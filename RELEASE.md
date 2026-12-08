@@ -1,13 +1,14 @@
 # Release checklist — `opencode-zdr-models`
 
-**Status: 1.0.0 was published to npm on 2026-11-07.** Future publishing
-requires explicit approval from the repository owner (Christopher Joseph). CI
-in this repository never publishes; there is no publish workflow and no npm
-token configured.
+**Status: 1.0.0 was published to npm on 2026-11-07. Publishing now happens
+through the `publish` workflow using npm trusted publishing (OIDC): pushing a
+`vX.Y.Z` tag runs the full release gate and publishes directly. No npm token
+is stored in this repository or on npm.** Pushing a release tag is the
+explicit publish approval by the repository owner.
 
 ## Supported runtime
 
-- OpenCode 2.2.5 (`@opencode/plugin` pinned to exactly `2.2.5`).
+- OpenCode 2.4.5 (`@opencode/plugin` pinned to exactly `2.4.5`).
 - Node.js `>=20` for development, tests, and CI. CI runs Node 20, 22, 24, and
   26.
 - The package entry is raw TypeScript (`exports["."] = "./src/index.ts"`). The
@@ -36,6 +37,9 @@ token configured.
 - [ ] `npm run typecheck` exits 0. Do not release while it fails.
 - [ ] `npm test` passes on Node 20, 22, 24, and 26.
 - [ ] CI matrix is green, including the `pack + install smoke` job.
+- [ ] The npm package's trusted publisher lists this repository and the
+      `publish.yml` workflow (npmjs.com → package settings → Trusted
+      publishing).
 - [ ] `npm pack --dry-run` contains only `package.json`, `README.md`,
       `LICENSE`, and `src/`. Tests, fixtures, lockfiles, and archives must not
       be shipped.
@@ -43,21 +47,26 @@ token configured.
 - [ ] `CHANGELOG.md` has an entry for the version with the release date.
 - [ ] README claims match code and live behavior.
 - [ ] No secrets, `node_modules/`, `*.tgz`, or coverage output are tracked.
-- [ ] Explicit publish approval has been recorded by the repository owner.
+- [ ] Release approval: pushing the `vX.Y.Z` tag (which triggers the publish
+      workflow) is the recorded approval by the repository owner.
 
-### Tag and publish (manual, after approval)
+### Tag and publish (tag push triggers the publish workflow)
 
 1. Confirm `CHANGELOG.md` has the release date for this version.
 2. Commit the release notes.
 3. Create the annotated tag:
    `git tag -a vX.Y.Z -m "vX.Y.Z"`
-4. Run the full gate once more on the tagged commit.
-5. Publish only with explicit approval:
-   `npm publish --access public`
-   `prepublishOnly` runs `npm run typecheck && npm test`, so a failing gate
-   blocks the publish.
-6. Push the tag and create the GitHub release from `CHANGELOG.md`.
-7. Never publish from CI or from an unapproved local shell.
+4. Push the tag: `git push origin vX.Y.Z`.
+5. The `publish` workflow (`.github/workflows/publish.yml`) verifies the tag
+   matches `package.json`, runs the full gate (`npm ci`, typecheck, tests,
+   `npm pack --dry-run`), and publishes with npm trusted publishing (OIDC).
+   Publishing requires the package's npm trusted publisher to list this
+   repository and workflow (`publish.yml`); a mismatch fails the publish.
+   Provenance attestations are generated automatically.
+6. Create the GitHub release from `CHANGELOG.md`.
+7. Never publish with a local shell or a traditional npm token; if OIDC
+   publishing fails, fix the trusted-publisher configuration instead of
+   falling back to a token.
 
 ## Post-publish distribution
 
@@ -131,7 +140,9 @@ Use this for every change to either plugin:
 - [ ] Scripts: `typecheck` (`tsc --noEmit`), `test` (`node --test test/`), and
       `prepublishOnly` (`npm run typecheck && npm test`).
 - [ ] CI: Node 20/22/24/26 matrix, `npm ci`, typecheck, tests,
-      `npm pack --dry-run`, and a packed-install smoke job. **No publish job.**
+      `npm pack --dry-run`, and a packed-install smoke job. Publishing runs
+      only in the tag-triggered `publish` workflow via npm trusted publishing
+      (OIDC); no npm token exists anywhere.
 - [ ] `LICENSE` (MIT, 2026), `CHANGELOG.md`, this `RELEASE.md`, and fixture
       provenance under `test/fixtures/README.md`.
 - [ ] `NOTICE` for third-party data where required (none in this repository;
