@@ -91,12 +91,12 @@ Command: `npm audit --omit=dev` (also `npm audit` for the full tree).
 ```
 
 The install tree is 273 packages (about 201 MB on disk) because
-`@opencode/plugin@2.2.5` pulls `@opencode/client`, `@opencode/schema`,
+`@opencode/plugin@2.2.5` pulled `@opencode/client`, `@opencode/schema`,
 `@opencode/util`, `effect`, and, through `@opencode/util`, the npm
 publishing/sigstore stack (`pacote`, `sigstore`, `tuf-js`, `@tufjs/models`,
 `make-fetch-happen`, `cacache`, `glob`, `minimatch`, `npm-packlist`, and
 related packages). The advisories are transitive and moderate (denial of
-service / glob/minimatch and sigstore/TUF paths); most report "no fix
+service / glob/minimatch and sigstore/TUF paths); most reported "no fix
 available" under the pinned 2.2.5 tree.
 
 **These advisories are not fixed by this change.** They are documented as a
@@ -129,7 +129,7 @@ Rationale:
 
 Use this for every change to either plugin:
 
-- [ ] `package.json`: exact `@opencode/plugin` pin (`2.2.5`),
+- [ ] `package.json`: exact `@opencode/plugin` pin (`2.4.5`),
       `engines.node >= 20`, `repository`, `author`, `homepage`, `bugs`,
       `publishConfig.access = public`, and a `files` allowlist.
 - [ ] `package-lock.json` committed; CI uses `npm ci`; no `node_modules/`,

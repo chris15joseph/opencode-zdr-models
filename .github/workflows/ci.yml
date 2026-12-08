@@ -76,7 +76,7 @@ jobs:
           const path = require("node:path")
           const pkgDir = path.join(process.cwd(), "node_modules", "opencode-zdr-models")
           const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"))
-          if (pkg.dependencies?.["@opencode/plugin"] !== "2.2.5") throw new Error("runtime dependency is not pinned")
+          if (pkg.dependencies?.["@opencode/plugin"] !== "2.4.5") throw new Error("runtime dependency is not pinned")
           if (pkg.engines?.node !== ">=20") throw new Error("engines.node is missing")
           const entry = path.join(pkgDir, pkg.exports["."])
           if (!fs.existsSync(entry)) throw new Error("package entry is missing: " + entry)
