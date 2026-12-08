@@ -1,21 +1,25 @@
 /**
  * Live data pipeline for retention policies.
  *
- * Fetches and parses the published privacy tables:
+ * Fetches and parses the published privacy data:
  *
+ * - https://opencode.ai/inference/go/v1/models (public models API)
+ *   Go catalog: machine-readable `go.zdr`/`go.training` flags per model ID,
+ *   plus the display-name map used to key the docs table.
  * - https://opencode.ai/docs/console/go#privacy
- *   Go catalog: "Model | Model training | Data retention" table.
+ *   Go catalog: "Model | Data retention" table and conditional footnotes,
+ *   merged over the API (worst signal wins).
  * - https://opencode.ai/docs/console/models#privacy
- *   Console catalog: privacy baseline plus per-model exception bullets.
+ *   Console catalog: the catalog-wide zero-retention baseline sentence plus
+ *   per-model exception bullets. The docs endpoints table ("Model | Model ID
+ *   | ...") maps display names to stable model IDs. Names are never
+ *   fabricated into IDs when no mapping exists.
  *
- * Both pages also publish a "Model | Model ID | ..." endpoints table which is
- * used to map display names to stable model IDs. Names are never fabricated
- * into IDs when the endpoints table has no mapping.
- *
- * The two pages are fetched independently (Promise.allSettled), so one page
- * failing does not discard the other page's successful data. Each provider
- * result reports `complete`; an empty parse is not complete and must not
- * replace a previous cache entry.
+ * Each provider is fetched independently, so one source failing does not
+ * discard the other provider's successful data. Each provider result reports
+ * `complete`; an empty parse is not complete and must not replace a previous
+ * cache entry. On Go, the docs page failing alone keeps a complete API-based
+ * result; the API failing alone keeps a complete docs-based result.
  */
 
 import {
@@ -28,6 +32,13 @@ import {
 
 export const GO_PAGE_URL = "https://opencode.ai/docs/console/go"
 export const CONSOLE_PAGE_URL = "https://opencode.ai/docs/console/models"
+/**
+ * Public, unauthenticated models API for the Go catalog. Since the docs
+ * redesign moved per-model IDs into the Console app, this endpoint is the
+ * authoritative machine-readable source for Go model IDs and their published
+ * privacy flags (`go.zdr`, `go.training`, `go.limited_regions`).
+ */
+export const GO_MODELS_API_URL = "https://opencode.ai/inference/go/v1/models"
 
 export interface ProviderFetchResult {
   providerID: string
@@ -37,6 +48,12 @@ export interface ProviderFetchResult {
   /** True only when the page was fetched and at least one policy parsed. */
   complete: boolean
   error?: string
+  /**
+   * Console only: the live page confirms a catalog-wide zero-retention
+   * baseline ("all models ... with the following exceptions"). Models without
+   * an exception policy then resolve to zero instead of unknown.
+   */
+  baselineZero?: boolean
 }
 
 export interface FetchResult {
@@ -422,8 +439,11 @@ export function nameKey(name: string): string {
 }
 
 /** Build display-name -> model-ID map from a "Model | Model ID | ..." table. */
-export function parseNameToIdMap(tables: string[][][]): Map<string, string> {
-  const map = new Map<string, string>()
+export function parseNameToIdMap(
+  tables: string[][][],
+  seed?: ReadonlyMap<string, string>,
+): Map<string, string> {
+  const map = new Map<string, string>(seed ? [...seed] : [])
   const ambiguous = new Set<string>()
   const nameHeaders = new Set(["model", "modelname", "name", "displayname", "display"])
   const idHeaders = new Set(["modelid", "id", "slug", "modelslug", "modelidslug"])
@@ -457,8 +477,30 @@ export function parseNameToIdMap(tables: string[][][]): Map<string, string> {
   return map
 }
 
+/**
+ * Resolve a privacy-table display name to a model ID.
+ *
+ * Exact name-key match first. As last resorts (in order): a seed entry keyed
+ * by the display name without its trailing revision digits (the Go catalog
+ * publishes "DeepSeek V4.1 Flash 1017" for the "DeepSeek V4.1 Flash" privacy
+ * row), then a unique prefix match whose extension is purely numeric — so a
+ * genuinely different model such as "GPT 6 Luna Decision" can never alias a
+ * shorter row like "GPT 6 Luna".
+ */
 function toID(name: string, nameToId: Map<string, string>): string | undefined {
-  return nameToId.get(nameKey(name))
+  const key = nameKey(name)
+  const exact = nameToId.get(key)
+  if (exact) return exact
+  if (key.length < 8) return undefined
+  let match: string | undefined
+  for (const [candidate, id] of nameToId) {
+    if (candidate.length <= key.length || !candidate.startsWith(key)) continue
+    // Only a trailing revision number may extend a display name.
+    if (!/^\d{2,}$/.test(candidate.slice(key.length))) continue
+    if (match !== undefined && match !== id) return undefined
+    match = id
+  }
+  return match
 }
 
 function dedupePolicies(policies: readonly ScopedPolicy[]): ScopedPolicy[] {
@@ -494,8 +536,8 @@ function hasTrainingSignal(text: string): boolean {
  *
  * Every recognized signal is considered and the most restrictive wins:
  * `training` > `not-zdr`/`unknown` > `30d` > `zero`. A multi-value cell such as
- * "0 days, 30 days" therefore becomes `30d`, and an unrecognized day count
- * (7/14/60 days) fails closed as `unknown`.
+ * "0 days, 30 days" therefore becomes `30d`, and any published positive
+ * retention other than 0/30 days (7/14/55/60...) fails closed as `not-zdr`.
  */
 export function classifyRetentionCell(cell: string): Retention | undefined {
   const text = stripTags(cell).toLowerCase()
@@ -516,9 +558,13 @@ export function classifyRetentionCell(cell: string): Retention | undefined {
     Number(match[1]),
   )
   if (dayValues.length > 0) {
-    // A day count we do not model is not safe to round down to 30d.
-    if (dayValues.some((value) => value !== 0 && value !== 30)) return "unknown"
-    return Math.max(...dayValues) === 0 ? "zero" : "30d"
+    const max = Math.max(...dayValues)
+    if (max === 0) return "zero"
+    if (max === 30) return "30d"
+    // Any other published positive retention (7/14/55/60 days...) is a known
+    // non-zero policy, not an unknown one: the endpoint provably retains
+    // data, so the model must stay hidden even with `showUnknown`.
+    return "not-zdr"
   }
 
   if (/\bzero[- ](?:data[- ])?retention\b|\bzero\s+days?\b/.test(text)) return "zero"
@@ -563,13 +609,20 @@ function conditionalFromFootnote(
   if (index < 0) return { conditions: "conditional zero; footnote not found" }
   const snippet = plain.slice(index, index + 500)
   const dateMatch = snippet.match(/valid through\s+([A-Za-z]+ \d{1,2}, \d{4})/i)
-  const conditions = snippet.split(/(?<=\.)\s+/)[0]?.slice(0, 300) ?? snippet.slice(0, 300)
-  if (!dateMatch) return { conditions: `${conditions} (validity window not found)` }
+  const sentences = snippet.split(/(?<=\.)\s+/)
+  const first = sentences[0]?.slice(0, 300) ?? snippet.slice(0, 300)
+  if (!dateMatch) return { conditions: `${first} (validity window not found)` }
   const parsed = Date.parse(dateMatch[1])
+  // Keep the published date-only form so the resolver can treat it as
+  // "valid through the end of that day". The conditions text includes the
+  // validity sentence, not just the first one.
+  const windowSentence = sentences.find((sentence) => sentence.includes(dateMatch[1]))
+  const conditions =
+    windowSentence && windowSentence !== sentences[0]
+      ? `${first} ${windowSentence}`.slice(0, 400)
+      : first
   return {
     conditions,
-    // Keep the published date-only form so the resolver can treat it as
-    // "valid through the end of that day".
     validUntil: Number.isFinite(parsed) ? new Date(parsed).toISOString().slice(0, 10) : undefined,
   }
 }
@@ -577,6 +630,11 @@ function conditionalFromFootnote(
 export interface ParseOptions {
   /** Injectable clock for deterministic conditional-footnote tests. */
   now?: number
+  /**
+   * Seed display-name -> model-ID map (typically from the Go models API) used
+   * when the docs page no longer publishes its own endpoints table.
+   */
+  nameToId?: ReadonlyMap<string, string>
 }
 
 /**
@@ -586,7 +644,7 @@ export interface ParseOptions {
  */
 export function parseGoPrivacy(html: string, options: ParseOptions = {}): ScopedPolicy[] {
   const tables = extractTables(html)
-  const nameToId = parseNameToIdMap(tables)
+  const nameToId = parseNameToIdMap(tables, options.nameToId)
   const policies: ScopedPolicy[] = []
   const now = options.now ?? Date.now()
   const today = new Date(now).toISOString().slice(0, 10)
@@ -657,10 +715,94 @@ export function parseGoPrivacy(html: string, options: ParseOptions = {}): Scoped
   return dedupePolicies(policies)
 }
 
+/**
+ * Validate the public Go models API payload.
+ *
+ * Each item carries the model `id`, its display `name`, and a `go` object with
+ * the published privacy flags: `zdr` (retains none of your data) and
+ * `training` (trains on request data). Items without parseable `id`/`name`
+ * are skipped entirely; items with `id`/`name` but unparseable flags still
+ * contribute to the display-name map but get no policy (they fail closed as
+ * `unknown` during resolution).
+ */
+/**
+ * Strip a trailing revision-number token from a display name before keying it
+ * ("DeepSeek V4.1 Flash 1017" -> "DeepSeek V4.1 Flash"). Names ending in a
+ * short version digit ("Gemini Embedding 2") are left alone: only 3-4 digit
+ * revision suffixes are stripped, and the base name must remain non-trivial.
+ */
+function baseName(name: string): string {
+  const stripped = name.replace(/\s+\d{3,4}$/, "").trim()
+  return stripped.length >= 6 && stripped !== name ? stripped : ""
+}
+
+export function parseGoModelsApi(
+  text: string,
+  options: ParseOptions = {},
+): { policies: ScopedPolicy[]; nameToId: Map<string, string> } {
+  const now = options.now ?? Date.now()
+  const today = new Date(now).toISOString().slice(0, 10)
+  const policies: ScopedPolicy[] = []
+  const nameToId = new Map<string, string>()
+
+  let root: unknown
+  try {
+    root = JSON.parse(text)
+  } catch {
+    return { policies, nameToId }
+  }
+  if (!isApiRecord(root) || !Array.isArray(root.data)) return { policies, nameToId }
+
+  for (const item of root.data) {
+    if (!isApiRecord(item)) continue
+    const id = typeof item.id === "string" ? item.id.trim().toLowerCase() : ""
+    const name = typeof item.name === "string" ? item.name.trim() : ""
+    if (!id || !name) continue
+    if (!/^[a-z0-9][a-z0-9._:-]*$/.test(id)) continue
+    const key = nameKey(name)
+    const existing = nameToId.get(key)
+    if (existing && existing !== id) continue
+    if (key) nameToId.set(key, id)
+    const base = baseName(name)
+    const baseKey = base ? nameKey(base) : ""
+    if (baseKey && baseKey !== key) {
+      const existingBase = nameToId.get(baseKey)
+      if (!existingBase) nameToId.set(baseKey, id)
+    }
+
+    const go = isApiRecord(item.go) ? item.go : undefined
+    const zdr = typeof go?.zdr === "boolean" ? go.zdr : undefined
+    const training = typeof go?.training === "boolean" ? go.training : undefined
+    if (zdr === undefined && training === undefined) continue
+
+    const retention: Retention = training === true ? "training" : zdr === true ? "zero" : "not-zdr"
+    const regionLimited = go?.limited_regions === true
+    const reasonParts = [
+      `Go models API (live ${today}): id="${id}", zdr=${String(zdr)}, training=${String(training)}`,
+    ]
+    if (regionLimited) reasonParts.push("published as region-limited; workspace region settings apply")
+    policies.push({
+      providerID: "opencode-go",
+      modelID: id,
+      name,
+      retention,
+      reason: reasonParts.join("; "),
+      source: "live",
+    })
+  }
+  return { policies: dedupePolicies(policies), nameToId }
+}
+
+function isApiRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
+}
+
 const API_FAMILIES: Record<string, string> = {
   openai: "gpt",
   anthropic: "claude",
   mistral: "mistral",
+  google: "gemini",
+  xai: "grok",
 }
 
 function consoleRetention(text: string, family?: string): Retention {
@@ -730,10 +872,39 @@ function listItems(section: string): string[] {
  * later documentation sections cannot create fake policies. API-family bullets
  * become provider-scoped family policies; unclassified model bullets become
  * `unknown` (fail closed) instead of being silently dropped.
+ *
+ * The section also publishes a catalog-wide baseline ("all models follow a
+ * zero-retention policy ... with the following exceptions"). When that
+ * sentence is present, `baselineZero` is true and resolution may treat scoped
+ * models without an exception policy as baseline zero. A page that no longer
+ * publishes the claim fails closed (`baselineZero: false`).
  */
-export function parseConsolePrivacy(html: string, options: ParseOptions = {}): ScopedPolicy[] {
+export interface ConsolePrivacyResult {
+  policies: ScopedPolicy[]
+  baselineZero: boolean
+}
+
+function consoleBaselineZero(section: string): boolean {
+  const text = stripTags(section).toLowerCase()
+  if (!/following\s+exceptions?/.test(text)) return false
+  // Inspect only the sentence that claims zero-retention. A negated claim
+  // ("we do not follow a zero-retention policy") never confirms the baseline;
+  // the live sentence's "do not ... training" is a training negation, not a
+  // claim negation.
+  const claim = text.split(/(?<=\.)\s+/).find((sentence) => /zero[- ]retention/.test(sentence))
+  if (!claim) return false
+  if (/\b(?:not|never|no\s+longer)\b[^.]*?(?:follow|offer|provide|apply|enforce|have)\b[^.]*?zero[- ]retention/.test(claim)) {
+    return false
+  }
+  return /\b(?:follow|have|use|apply|enforce|provide|offer)\b[^.]{0,80}zero[- ]retention/.test(claim)
+}
+
+export function parseConsolePrivacy(
+  html: string,
+  options: ParseOptions = {},
+): ConsolePrivacyResult {
   const tables = extractTables(html)
-  const nameToId = parseNameToIdMap(tables)
+  const nameToId = parseNameToIdMap(tables, options.nameToId)
   const policies: ScopedPolicy[] = []
   const now = options.now ?? Date.now()
   const today = new Date(now).toISOString().slice(0, 10)
@@ -747,7 +918,7 @@ export function parseConsolePrivacy(html: string, options: ParseOptions = {}): S
     const subject = bullet.slice(0, sep).trim()
     const rest = bullet.slice(sep + 1).trim()
 
-    const apiFamily = subject.match(/^(OpenAI|Anthropic|Mistral)\s+(?:APIs?|endpoints?)\b/i)
+    const apiFamily = subject.match(/^(OpenAI|Anthropic|Mistral|Google|xAI)\s+(?:APIs?|endpoints?)\b/i)
     if (apiFamily) {
       const familyName = apiFamily[1].toLowerCase()
       const family = API_FAMILIES[familyName]
@@ -781,37 +952,39 @@ export function parseConsolePrivacy(html: string, options: ParseOptions = {}): S
       source: "live",
     })
   }
-  return dedupePolicies(policies)
+  return { policies: dedupePolicies(policies), baselineZero: consoleBaselineZero(section) }
 }
 
 // ---------------------------------------------------------------------------
 // Fetch
 // ---------------------------------------------------------------------------
 
-interface PageDescriptor {
-  providerID: string
-  url: string
-  parse: (html: string) => ScopedPolicy[]
+interface RawResponse {
+  ok: true
+  text: string
+  fetchedAt: string
 }
 
-const PAGES: readonly PageDescriptor[] = [
-  { providerID: "opencode-go", url: GO_PAGE_URL, parse: parseGoPrivacy },
-  { providerID: "opencode", url: CONSOLE_PAGE_URL, parse: parseConsolePrivacy },
-]
+interface RawFailure {
+  ok: false
+  error: string
+  fetchedAt: string
+}
 
 /**
- * Fetch one page with a hard per-attempt deadline.
+ * Fetch one URL with a hard per-attempt deadline.
  *
  * `Promise.race` is deliberate: even a `fetchImpl` that ignores its abort
  * signal cannot hang the caller past the deadline. The external signal is
- * raced too, so cleanup aborts in-flight work immediately.
+ * raced too, so cleanup aborts in-flight work immediately. Parsing is left to
+ * the caller so one provider can combine several raw sources.
  */
-async function fetchPage(
-  page: PageDescriptor,
+async function fetchRaw(
+  url: string,
   fetchImpl: typeof fetch,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<ProviderFetchResult> {
+): Promise<RawResponse | RawFailure> {
   const fetchedAt = new Date().toISOString()
   const controller = new AbortController()
   const attemptTimeout =
@@ -822,18 +995,15 @@ async function fetchPage(
   let timer: ReturnType<typeof setTimeout> | undefined
   let onAbort: (() => void) | undefined
 
-  const failed = (error: unknown): ProviderFetchResult => ({
-    providerID: page.providerID,
-    policies: [],
-    source: page.url,
-    fetchedAt,
-    complete: false,
+  const failure = (error: unknown): RawFailure => ({
+    ok: false,
     error: error instanceof Error ? error.message : String(error),
+    fetchedAt,
   })
 
   if (signal?.aborted) {
     controller.abort()
-    return failed(new Error("aborted"))
+    return failure(new Error("aborted"))
   }
 
   const timeout = new Promise<never>((_, reject) => {
@@ -853,57 +1023,173 @@ async function fetchPage(
   })
 
   const work = (async () => {
-    const response = await fetchImpl(page.url, { signal: controller.signal })
-    if (!response.ok) throw new Error(`${page.url} returned ${response.status}`)
-    const html = await response.text()
-    return page.parse(html)
+    const response = await fetchImpl(url, { signal: controller.signal })
+    if (!response.ok) throw new Error(`${url} returned ${response.status}`)
+    return response.text()
   })()
 
   try {
-    const parsed = await Promise.race([work, timeout, aborted])
-    // De-duplicate by (provider, modelID); conflicting duplicates keep the
-    // worst signal via toPolicyMap.
-    const policies = dedupePolicies(parsed)
-    return {
-      providerID: page.providerID,
-      policies,
-      source: page.url,
-      fetchedAt,
-      complete: policies.length > 0,
-      ...(policies.length === 0 ? { error: "page parsed zero policies" } : {}),
-    }
+    const text = await Promise.race([work, timeout, aborted])
+    return { ok: true, text, fetchedAt }
   } catch (error) {
-    return failed(error)
+    return failure(error)
   } finally {
     if (timer !== undefined) clearTimeout(timer)
     if (signal && onAbort) signal.removeEventListener("abort", onAbort)
   }
 }
 
+function failureResult(
+  providerID: string,
+  source: string,
+  raw: RawFailure,
+  error?: string,
+): ProviderFetchResult {
+  return {
+    providerID,
+    policies: [],
+    source,
+    fetchedAt: raw.fetchedAt,
+    complete: false,
+    error: error ?? raw.error,
+  }
+}
+
 /**
- * Fetch both documentation pages independently. A failure on one page is
- * reported in that provider's `error` field and does not discard the other
- * provider's data. An empty parse is `complete: false`.
+ * Combine the Go sources into one provider result.
+ *
+ * The models API is the primary source: it publishes machine-readable
+ * `go.zdr`/`go.training` flags per model ID. The docs privacy table is merged
+ * on top (worst signal wins) so published conditional windows — such as the
+ * DeepSeek footnote's monthly ZDR agreement — can only restrict, never widen,
+ * the API's classification. The API's display names also seed the docs table's
+ * name-to-ID mapping, which the redesigned docs page no longer ships itself.
+ */
+async function fetchGoProvider(
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ProviderFetchResult> {
+  const [apiRaw, pageRaw] = await Promise.all([
+    fetchRaw(GO_MODELS_API_URL, fetchImpl, timeoutMs, signal),
+    fetchRaw(GO_PAGE_URL, fetchImpl, timeoutMs, signal),
+  ])
+
+  let apiPolicies: ScopedPolicy[] = []
+  let nameToId = new Map<string, string>()
+  const errors: string[] = []
+  if (apiRaw.ok) {
+    const parsed = parseGoModelsApi(apiRaw.text, { now: Date.now() })
+    apiPolicies = parsed.policies
+    nameToId = parsed.nameToId
+    if (apiPolicies.length === 0) errors.push(`${GO_MODELS_API_URL} parsed zero policies`)
+  } else {
+    errors.push(`${GO_MODELS_API_URL}: ${apiRaw.error}`)
+  }
+
+  let pagePolicies: ScopedPolicy[] = []
+  if (pageRaw.ok) {
+    pagePolicies = parseGoPrivacy(pageRaw.text, { now: Date.now(), nameToId })
+    if (pagePolicies.length === 0) errors.push(`${GO_PAGE_URL} parsed zero policies`)
+  } else {
+    errors.push(`${GO_PAGE_URL}: ${pageRaw.error}`)
+  }
+
+  const policies = mergeGoPolicies(pagePolicies, apiPolicies)
+  const complete = policies.length > 0
+  return {
+    providerID: "opencode-go",
+    policies,
+    source: apiPolicies.length > 0 ? GO_MODELS_API_URL : GO_PAGE_URL,
+    fetchedAt: (apiRaw.ok ? apiRaw.fetchedAt : pageRaw.ok ? pageRaw.fetchedAt : apiRaw.fetchedAt),
+    complete,
+    ...(complete ? {} : { error: errors.join("; ") || "parsed zero policies" }),
+  }
+}
+
+/**
+ * Merge docs-table policies with API policies per model ID.
+ *
+ * Docs rows carry the richer published detail (durations, conditional
+ * windows); the API is the authoritative classification. The worst signal
+ * wins, and a conditional window only survives when the merged classification
+ * is still zero.
+ */
+function mergeGoPolicies(
+  pagePolicies: readonly ScopedPolicy[],
+  apiPolicies: readonly ScopedPolicy[],
+): ScopedPolicy[] {
+  const byId = new Map<string, ScopedPolicy>()
+  for (const policy of pagePolicies) byId.set(policy.modelID, policy)
+  const merged: ScopedPolicy[] = []
+  for (const api of apiPolicies) {
+    const doc = byId.get(api.modelID)
+    byId.delete(api.modelID)
+    if (!doc) {
+      merged.push(api)
+      continue
+    }
+    const retention = worstRetention(api.retention, doc.retention) ?? api.retention
+    const zeroish = retention === "zero"
+    merged.push({
+      ...doc,
+      retention,
+      source: "live",
+      reason: `${api.reason}; ${doc.reason}`,
+      ...(zeroish ? { validUntil: doc.validUntil, conditions: doc.conditions } : {}),
+    })
+  }
+  for (const policy of byId.values()) merged.push(policy)
+  return dedupePolicies(merged)
+}
+
+async function fetchConsoleProvider(
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ProviderFetchResult> {
+  const raw = await fetchRaw(CONSOLE_PAGE_URL, fetchImpl, timeoutMs, signal)
+  if (!raw.ok) return failureResult("opencode", CONSOLE_PAGE_URL, raw)
+  const { policies, baselineZero } = parseConsolePrivacy(raw.text, { now: Date.now() })
+  const complete = policies.length > 0
+  return {
+    providerID: "opencode",
+    policies,
+    source: CONSOLE_PAGE_URL,
+    fetchedAt: raw.fetchedAt,
+    complete,
+    ...(complete ? {} : { error: "page parsed zero policies" }),
+    ...(complete && baselineZero ? { baselineZero: true } : {}),
+  }
+}
+
+/**
+ * Fetch the live policy sources independently: the Go models API plus the Go
+ * docs page for `opencode-go`, and the Console docs page for `opencode`. A
+ * failure on one source is reported in that provider's `error` field and does
+ * not discard the other provider's data. An empty parse is `complete: false`.
  */
 export async function fetchRetentionPolicies(
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 10_000,
   signal?: AbortSignal,
 ): Promise<FetchResult> {
-  const settled = await Promise.allSettled(
-    PAGES.map((page) => fetchPage(page, fetchImpl, timeoutMs, signal)),
-  )
+  const settled = await Promise.allSettled([
+    fetchGoProvider(fetchImpl, timeoutMs, signal),
+    fetchConsoleProvider(fetchImpl, timeoutMs, signal),
+  ])
 
+  const providerIDs = ["opencode-go", "opencode"]
   const providers: Record<string, ProviderFetchResult> = {}
   for (const [index, item] of settled.entries()) {
-    const page = PAGES[index]
+    const providerID = providerIDs[index]
     if (item.status === "fulfilled") {
-      providers[item.value.providerID] = item.value
+      providers[providerID] = item.value
     } else {
-      providers[page.providerID] = {
-        providerID: page.providerID,
+      providers[providerID] = {
+        providerID,
         policies: [],
-        source: page.url,
+        source: "",
         fetchedAt: new Date().toISOString(),
         complete: false,
         error: item.reason instanceof Error ? item.reason.message : String(item.reason),
@@ -917,6 +1203,6 @@ export async function fetchRetentionPolicies(
     providers,
     sources,
     fetchedAt: new Date().toISOString(),
-    complete: PAGES.every((page) => providers[page.providerID]?.complete === true),
+    complete: providerIDs.every((providerID) => providers[providerID]?.complete === true),
   }
 }

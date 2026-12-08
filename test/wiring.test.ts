@@ -15,16 +15,18 @@ import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import plugin, { CACHE_KEY, CACHE_VERSION } from "../src/index.ts"
-import { CONSOLE_PAGE_URL, GO_PAGE_URL } from "../src/fetch.ts"
+import { CONSOLE_PAGE_URL, GO_MODELS_API_URL, GO_PAGE_URL } from "../src/fetch.ts"
 import { snapshotPolicyMap } from "../src/retention.ts"
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
 const goHtml = readFileSync(join(fixtures, "console-go.html"), "utf8")
 const modelsHtml = readFileSync(join(fixtures, "console-models.html"), "utf8")
+const goApiJson = readFileSync(join(fixtures, "go-models-api.json"), "utf8")
 
-// Freeze the wall clock inside the bundled snapshot's trust window. Runtime
-// behaviour after 30 days is still covered explicitly in retention.test.ts.
-const SNAPSHOT_WINDOW_NOW = Date.parse("2026-11-02T12:00:00Z")
+// Freeze the wall clock inside the bundled snapshot's trust window (captured
+// 2026-12-07). Runtime behaviour after 30 days is still covered explicitly in
+// retention.test.ts.
+const SNAPSHOT_WINDOW_NOW = Date.parse("2026-12-20T12:00:00Z")
 before(() => mock.timers.enable({ apis: ["Date"], now: SNAPSHOT_WINDOW_NOW }))
 after(() => mock.timers.reset())
 
@@ -206,6 +208,7 @@ function fixtureFetch(calls: string[] = []) {
   return (async (input: string | URL | Request): Promise<Response> => {
     const url = String(input)
     calls.push(url)
+    if (url.startsWith(GO_MODELS_API_URL)) return new Response(goApiJson)
     if (url.startsWith(GO_PAGE_URL)) return new Response(goHtml)
     if (url.startsWith(CONSOLE_PAGE_URL)) return new Response(modelsHtml)
     throw new Error(`unexpected fetch: ${url}`)
@@ -341,7 +344,7 @@ test("corrupt/future/stale caches fall back to snapshot and never throw", async 
         })
         const cleanup = await plugin.setup(harness.ctx as never)
         assert.equal(harness.transforms.length, 1)
-        await waitFor(() => fetches === 2, "background refresh after invalid cache")
+        await waitFor(() => fetches === 3, "background refresh after invalid cache")
         assert.deepEqual(harness.apply(), ["opencode/gpt-5"])
         await cleanup?.()
       })
@@ -397,7 +400,7 @@ test("storage.set failure keeps fresh live data instead of reverting to cache", 
       const payload = setCalls[0].value
       assert.equal(payload.version, CACHE_VERSION)
       assert.equal(payload.providers["opencode-go"].providerID, "opencode-go")
-      assert.equal(payload.providers["opencode-go"].source, GO_PAGE_URL)
+      assert.equal(payload.providers["opencode-go"].source, GO_MODELS_API_URL)
       assert.equal(payload.providers["opencode-go"].complete, true)
       assert.ok(Array.isArray(payload.providers["opencode-go"].policies))
       assert.equal(typeof payload.providers["opencode-go"].fetchedAt, "string")
@@ -458,7 +461,7 @@ test("empty 200 responses do not replace last-known-good cache", async () => {
 
     await withFetch(fakeFetch, async () => {
       const cleanup = await plugin.setup(harness.ctx as never)
-      await waitFor(() => fetches === 2, "empty refresh")
+      await waitFor(() => fetches === 3, "empty refresh")
       await flush()
       assert.equal(harness.storageSets.length, 0, "empty parse must not be cached")
       const removed = harness.apply()
@@ -468,7 +471,7 @@ test("empty 200 responses do not replace last-known-good cache", async () => {
   })
 })
 
-test("one failed page still applies the other provider independently", async () => {
+test("one failed source still applies the other provider independently", async () => {
   await silently(async () => {
     const harness = makeHarness({
       models: [
@@ -480,6 +483,7 @@ test("one failed page still applies the other provider independently", async () 
     })
     const fakeFetch = (async (input: string | URL | Request): Promise<Response> => {
       const url = String(input)
+      if (url.startsWith(GO_MODELS_API_URL)) return new Response(goApiJson)
       if (url.startsWith(GO_PAGE_URL)) return new Response(goHtml)
       if (url.startsWith(CONSOLE_PAGE_URL)) return new Response("down", { status: 503 })
       throw new Error(`unexpected fetch: ${url}`)
@@ -495,8 +499,9 @@ test("one failed page still applies the other provider independently", async () 
       const removed = harness.apply()
       assert.ok(removed.includes("opencode-go/grok-4.7"))
       assert.ok(removed.includes("opencode/gpt-5"))
-      // Console page failed: its snapshot baseline keeps Console Grok zero.
-      assert.equal(removed.includes("opencode/grok-4.7"), false)
+      // The Console snapshot keeps its own published values: Grok is a 30-day
+      // xAI exception there too, while catalog zeros stay available.
+      assert.ok(removed.includes("opencode/grok-4.7"))
       assert.equal(removed.includes("opencode-go/kimi-k3"), false)
       await cleanup?.()
     })
@@ -594,7 +599,7 @@ test("invalid showUnknown/providers/verifiedZdr warn and use safe fallbacks", as
 
 test("expired snapshot zeros stay disabled even with showUnknown", async () => {
   await silently(async () => {
-    mock.timers.setTime(Date.parse("2026-12-01T00:00:00.000Z"))
+    mock.timers.setTime(Date.parse("2027-01-10T00:00:00.000Z"))
     try {
       const fakeFetch = (async () =>
         new Response("<html><body>no tables</body></html>")) as typeof fetch
@@ -649,17 +654,23 @@ test("slow fetch cannot overlap the next timer tick", async () => {
       await withFetch(fakeFetch, async () => {
         const harness = makeHarness()
         const cleanup = await plugin.setup(harness.ctx as never)
-        await waitFor(() => pending.length === 2, "initial two page fetches")
+        await waitFor(() => pending.length === 3, "initial three source fetches")
         const timer = timers.records.at(-1)
         assert.ok(timer)
         timer.callback()
         timer.callback()
         await flush()
-        assert.equal(pending.length, 2, "in-flight guard must skip overlapping ticks")
+        assert.equal(pending.length, 3, "in-flight guard must skip overlapping ticks")
 
         for (const request of pending) {
           request.resolve(
-            new Response(request.url.startsWith(GO_PAGE_URL) ? goHtml : modelsHtml),
+            new Response(
+              request.url.startsWith(GO_MODELS_API_URL)
+                ? goApiJson
+                : request.url.startsWith(GO_PAGE_URL)
+                  ? goHtml
+                  : modelsHtml,
+            ),
           )
         }
         await waitFor(() => harness.reloads >= 1, "reload after live data")

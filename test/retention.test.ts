@@ -22,6 +22,7 @@ import {
   parseGoPrivacy,
   parseConsolePrivacy,
   fetchRetentionPolicies,
+  GO_MODELS_API_URL,
   GO_PAGE_URL,
   CONSOLE_PAGE_URL,
 } from "../src/fetch.ts"
@@ -51,9 +52,12 @@ import {
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
 const goHtml = readFileSync(join(fixtures, "console-go.html"), "utf8")
 const modelsHtml = readFileSync(join(fixtures, "console-models.html"), "utf8")
+const goApiJson = readFileSync(join(fixtures, "go-models-api.json"), "utf8")
 
-const FRESH = Date.parse("2026-11-02T12:00:00Z")
-const STALE = Date.parse("2026-12-05T12:00:00Z")
+/** Inside the bundled snapshot window (captured 2026-12-07). */
+const FRESH = Date.parse("2026-12-20T12:00:00Z")
+/** More than 30 days after the snapshot capture. */
+const STALE = Date.parse("2027-01-10T12:00:00Z")
 
 function table(headers: string[], rows: string[][]): string {
   return `<table><thead><tr>${headers
@@ -119,7 +123,7 @@ test("Mistral defaults to not-zdr and is hidden; no zero snapshot/rule", () => {
   )
 
   // The live Console Mistral bullet is parsed as a not-zdr family exception.
-  const consoleMap = toPolicyMap(parseConsolePrivacy(modelsHtml))
+  const consoleMap = toPolicyMap(parseConsolePrivacy(modelsHtml).policies)
   assert.equal(consoleMap.get("opencode")?.get("family:mistral")?.retention, "not-zdr")
 
   // verifiedZdr is a user attestation only; it is scoped, not automatic.
@@ -154,7 +158,7 @@ test("training dominates retention, including Yes* variants and unknown retentio
 })
 
 test("unclassified live retention is unknown and never falls back to a snapshot zero", () => {
-  const live = parseGoPrivacy(goDoc([["Kimi K3", "kimi-k3", "Not used", "14 days"]]))
+  const live = parseGoPrivacy(goDoc([["Kimi K3", "kimi-k3", "Not used", "some unknown policy wording"]]))
   assert.equal(live.length, 1)
   assert.equal(live[0].retention, "unknown")
 
@@ -162,11 +166,22 @@ test("unclassified live retention is unknown and never falls back to a snapshot 
     { "opencode-go": cachedProvider("opencode-go", live, new Date(FRESH).toISOString()) },
     snapshotPolicyMap(),
   )
-  const resolved = resolveRetention("opencode-go", "kimi-k3", active, { now: FRESH })
+  const resolved = resolveRetention("opencode-go", "kimi-k3", active.map, { now: FRESH })
   assert.equal(resolved.retention, "unknown")
   assert.equal(resolved.scoped, true)
   assert.equal(isAllowed(resolved, false), false)
   assert.equal(isAllowed(resolved, true), true)
+})
+
+test("published non-zero day values are not-zdr and hidden even with showUnknown", () => {
+  const live = parseGoPrivacy(goDoc([["Kimi K3", "kimi-k3", "Not used", "14 days"]]))
+  assert.equal(live.length, 1)
+  assert.equal(live[0].retention, "not-zdr")
+
+  const resolved = resolveRetention("opencode-go", "kimi-k3", toPolicyMap(live), { now: FRESH })
+  assert.equal(resolved.retention, "not-zdr")
+  assert.equal(isAllowed(resolved, false), false)
+  assert.equal(isAllowed(resolved, true), false)
 })
 
 test("negated zero-retention wording is never classified as zero", () => {
@@ -191,7 +206,7 @@ test("negated zero-retention wording is never classified as zero", () => {
     ["Bad Model: This endpoint does not offer zero-retention; data is kept for 30 days."],
     [["Bad Model", "bad-model"]],
   )
-  const consoleMap = toPolicyMap(parseConsolePrivacy(doc))
+  const consoleMap = toPolicyMap(parseConsolePrivacy(doc).policies)
   assert.equal(consoleMap.get("opencode")?.get("bad-model")?.retention, "not-zdr")
 })
 
@@ -219,13 +234,23 @@ test("policies are provider-scoped: openrouter untouched, opencode-go zero", () 
   assert.equal(isAllowed(resolveRetention("openrouter", "mistral-large-4"), false), true)
 })
 
-test("Console Grok/Muse baseline is zero while Go keeps its own values", () => {
+test("published API-family exceptions: Grok/Google on both providers, Muse per Go", () => {
   const snapshot = snapshotPolicyMap()
-  assert.equal(resolveRetention("opencode", "grok-4.7", snapshot, { now: FRESH }).retention, "zero")
+  // The live Console page now publishes xAI and Google API exceptions, so the
+  // family rules cover Grok and Gemini on both providers.
+  assert.equal(resolveRetention("opencode", "grok-4.7", snapshot, { now: FRESH }).retention, "30d")
+  assert.equal(
+    resolveRetention("opencode", "gemini-4-neon", snapshot, { now: FRESH }).retention,
+    "not-zdr",
+  )
   assert.equal(resolveRetention("opencode", "muse-spark-1.3", snapshot, { now: FRESH }).retention, "zero")
   assert.equal(resolveRetention("opencode", "muse-wonder-1.0", snapshot, { now: FRESH }).retention, "zero")
 
   assert.equal(resolveRetention("opencode-go", "grok-4.7", snapshot, { now: FRESH }).retention, "30d")
+  assert.equal(
+    resolveRetention("opencode-go", "gemini-4-argon", snapshot, { now: FRESH }).retention,
+    "not-zdr",
+  )
   assert.equal(
     resolveRetention("opencode-go", "muse-spark-1.3-contributor", snapshot, { now: FRESH }).retention,
     "not-zdr",
@@ -235,10 +260,12 @@ test("Console Grok/Muse baseline is zero while Go keeps its own values", () => {
 })
 
 test("Pulse Alpha Free is training, including the 'retained and used' bullet", () => {
-  const pulse = resolveRetention("opencode", "pulse-alpha-free")
-  assert.equal(pulse.retention, "training")
-  assert.equal(isAllowed(pulse, false), false)
-  assert.equal(isAllowed(pulse, true), false)
+  // The snapshot no longer enumerates Pulse (the live page lists it as
+  // baseline zero again); Big Pickle carries the training exception.
+  const pickle = resolveRetention("opencode", "big-pickle")
+  assert.equal(pickle.retention, "training")
+  assert.equal(isAllowed(pickle, false), false)
+  assert.equal(isAllowed(pickle, true), false)
 
   const parsed = parseConsolePrivacy(
     consoleDoc(
@@ -248,7 +275,7 @@ test("Pulse Alpha Free is training, including the 'retained and used' bullet", (
       [["Pulse Alpha Free", "pulse-alpha-free"]],
     ),
   )
-  const consoleMap = toPolicyMap(parsed)
+  const consoleMap = toPolicyMap(parsed.policies)
   assert.equal(consoleMap.get("opencode")?.get("pulse-alpha-free")?.retention, "training")
 })
 
@@ -290,7 +317,7 @@ test("snapshot age and validUntil conditions fail closed for stale zero policies
       retention: "zero",
       reason: "test conditional zero",
       source: "snapshot",
-      validUntil: "2026-12-01",
+      validUntil: "2027-01-01",
     },
   ])
   assert.equal(resolveRetention("opencode", "valid-model", valid, { now: FRESH }).retention, "zero")
@@ -352,14 +379,15 @@ test("showUnknown only widens scoped unknown models", () => {
   const outOfScope = resolveRetention("openrouter", "never-published")
   assert.equal(isAllowed(outOfScope, false), true)
 
-  assert.equal(isAllowed(resolveRetention("opencode", "pulse-alpha-free"), true), false)
+  assert.equal(isAllowed(resolveRetention("opencode", "big-pickle"), true), false)
   assert.equal(isAllowed(resolveRetention("opencode", "gpt-5"), true), false)
   assert.equal(isAllowed(resolveRetention("opencode-go", "grok-4.7"), true), false)
 })
 
-test("partial page failure applies the successful provider and keeps the other snapshot", async () => {
+test("partial source failure applies the successful provider and keeps the other snapshot", async () => {
   const fakeFetch = async (input: string | URL | Request): Promise<Response> => {
     const url = String(input)
+    if (url.startsWith(GO_MODELS_API_URL)) return new Response(goApiJson)
     if (url.startsWith(GO_PAGE_URL)) return new Response(goHtml)
     if (url.startsWith(CONSOLE_PAGE_URL)) return new Response("down", { status: 503 })
     throw new Error(`unexpected fetch: ${url}`)
@@ -367,15 +395,68 @@ test("partial page failure applies the successful provider and keeps the other s
   const result = await fetchRetentionPolicies(fakeFetch as typeof fetch)
   assert.equal(result.providers["opencode-go"].complete, true)
   assert.equal(result.providers["opencode"].complete, false)
-  assert.deepEqual(result.sources, [GO_PAGE_URL])
+  assert.deepEqual(result.sources, [GO_MODELS_API_URL])
   assert.equal(result.complete, false)
 
   const active = buildActivePolicyMap(result.providers, snapshotPolicyMap())
-  assert.equal(resolveRetention("opencode-go", "kimi-k3", active, { now: FRESH }).retention, "zero")
-  assert.equal(resolveRetention("opencode-go", "grok-4.7", active, { now: FRESH }).retention, "30d")
+  assert.equal(resolveRetention("opencode-go", "kimi-k3", active.map, { now: FRESH }).retention, "zero")
+  // The API publishes Grok as not ZDR; the docs 30-day row cannot widen it.
+  assert.equal(resolveRetention("opencode-go", "grok-4.7", active.map, { now: FRESH }).retention, "not-zdr")
   // Console page failed, so its snapshot baseline still applies.
-  assert.equal(resolveRetention("opencode", "grok-4.7", active, { now: FRESH }).retention, "zero")
-  assert.equal(resolveRetention("opencode", "gpt-5", active, { now: FRESH }).retention, "30d")
+  assert.equal(resolveRetention("opencode", "grok-4.7", active.map, { now: FRESH }).retention, "30d")
+  assert.equal(resolveRetention("opencode", "gpt-5", active.map, { now: FRESH }).retention, "30d")
+  assert.equal(resolveRetention("opencode", "kimi-k2.5", active.map, { now: FRESH }).retention, "zero")
+})
+
+test("a live-confirmed Console baseline covers models the snapshot does not list", () => {
+  const snapshot = snapshotPolicyMap()
+  // Offline, a model absent from the enumeration fails closed.
+  const offline = resolveRetention("opencode", "brand-new-free-model", snapshot, { now: FRESH })
+  assert.equal(offline.retention, "unknown")
+  assert.equal(isAllowed(offline, false), false)
+
+  // With the live baseline flag, the provider's catalog-wide claim applies.
+  const active = buildActivePolicyMap(
+    {
+      opencode: {
+        providerID: "opencode",
+        policies: [
+          {
+            providerID: "opencode",
+            modelID: "big-pickle",
+            name: "Big Pickle",
+            retention: "training",
+            reason: "live exception",
+            source: "live",
+          },
+        ],
+        source: CONSOLE_PAGE_URL,
+        fetchedAt: new Date(FRESH).toISOString(),
+        complete: true,
+        baselineZero: true,
+      },
+    },
+    snapshotPolicyMap(),
+  )
+  const live = resolveRetention("opencode", "brand-new-free-model", active.map, {
+    now: FRESH,
+    baselines: active.baselines,
+  })
+  assert.equal(live.retention, "zero")
+  assert.equal(isAllowed(live, false), true)
+
+  // Exceptions still win over the baseline.
+  const excepted = resolveRetention("opencode", "big-pickle", active.map, {
+    now: FRESH,
+    baselines: active.baselines,
+  })
+  assert.equal(excepted.retention, "training")
+  assert.equal(isAllowed(excepted, false), false)
+
+  // Without a confirmed baseline the same model stays unknown.
+  const noBaseline = resolveRetention("opencode", "brand-new-free-model", active.map, { now: FRESH })
+  assert.equal(noBaseline.retention, "unknown")
+  assert.equal(isAllowed(noBaseline, false), false)
 })
 
 test("empty/incomplete fetches never replace last-known-good provider data", async () => {
@@ -407,7 +488,7 @@ test("empty/incomplete fetches never replace last-known-good provider data", asy
     { "opencode-go": { ...good, complete: false, policies: [] } },
     snapshotPolicyMap(),
   )
-  assert.equal(resolveRetention("opencode-go", "kimi-k3", active, { now: FRESH }).retention, "zero")
+  assert.equal(resolveRetention("opencode-go", "kimi-k3", active.map, { now: FRESH }).retention, "zero")
 })
 
 test("cache payload validation rejects future/stale/corrupt data and keeps valid providers", () => {
@@ -470,6 +551,18 @@ test("cache payload validation rejects future/stale/corrupt data and keeps valid
     providers: { "opencode-go": { ...provider, providerID: "opencode" } },
   }
   assert.equal(parseCachedPayload(mismatched, FRESH), undefined)
+
+  // A non-boolean baselineZero is corrupt and voids the provider entry.
+  const badBaseline = {
+    ...payload,
+    providers: { "opencode-go": { ...provider, baselineZero: "yes" } },
+  }
+  assert.equal(parseCachedPayload(badBaseline, FRESH), undefined)
+  const withBaseline = {
+    ...payload,
+    providers: { "opencode-go": { ...provider, baselineZero: true } },
+  }
+  assert.equal(parseCachedPayload(withBaseline, FRESH)?.providers["opencode-go"].baselineZero, true)
 })
 
 test("option validation clamps refreshHours and validates providers/verifiedZdr", () => {

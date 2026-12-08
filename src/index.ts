@@ -43,7 +43,7 @@ import {
 } from "./retention.ts"
 
 export const CACHE_KEY = "policies/v2"
-export const CACHE_VERSION = 2
+export const CACHE_VERSION = 3
 export const CACHE_MAX_AGE_MS = 30 * 86_400_000
 export const MIN_REFRESH_HOURS = 1
 export const MAX_REFRESH_HOURS = 596
@@ -68,6 +68,8 @@ interface CachedProvider {
   source: string
   fetchedAt: string
   complete: boolean
+  /** Console only: live-confirmed catalog-wide zero-retention baseline. */
+  baselineZero?: boolean
 }
 
 interface CachedPayload {
@@ -183,6 +185,7 @@ function isCachedProvider(value: unknown, key: string, now: number): value is Ca
   const fetched = Date.parse(value.fetchedAt)
   if (!Number.isFinite(fetched) || fetched > now || now - fetched > CACHE_MAX_AGE_MS) return false
   const providerID = normalizedID(value.providerID)
+  if (value.baselineZero !== undefined && typeof value.baselineZero !== "boolean") return false
   return value.policies.every(
     (policy) => isScopedPolicy(policy) && normalizedID(policy.providerID) === providerID,
   )
@@ -217,6 +220,7 @@ function providerCacheFrom(result: ProviderFetchResult): CachedProvider {
     source: result.source,
     fetchedAt: result.fetchedAt,
     complete: result.complete,
+    ...(result.baselineZero !== undefined ? { baselineZero: result.baselineZero } : {}),
   }
 }
 
@@ -234,43 +238,48 @@ export function mergeProviderData(
   return merged
 }
 
-/**
- * Build the active policy map:
- * - Console (`opencode`): snapshot baseline overlaid with live exceptions.
- * - Go (`opencode-go`): a complete live table is exhaustive; otherwise snapshot.
- * - Other configured providers: live if complete, snapshot otherwise.
- */
+/** The active policy state: scoped policies plus per-provider live baselines. */
+export interface ActivePolicies {
+  map: PolicyMap
+  baselines: ReadonlyMap<string, boolean>
+}
+
 export function buildActivePolicyMap(
   providers: Record<string, CachedProvider> | undefined,
   snapshot: PolicyMap = snapshotPolicyMap(),
-): PolicyMap {
+): ActivePolicies {
   let active: PolicyMap = new Map()
   for (const [providerID, policies] of snapshot) {
     active.set(providerID, new Map(policies))
   }
+  const baselines = new Map<string, boolean>()
   for (const [providerID, provider] of Object.entries(providers ?? {})) {
     if (!provider.complete || provider.policies.length === 0) continue
     const live = toPolicyMap(provider.policies)
     if (providerID === "opencode") {
-      // Console docs state a baseline + exceptions, so keep snapshot baseline
-      // entries and let live exceptions override them.
+      // The live Console parse carries the exception bullets. When the page
+      // still publishes the catalog-wide zero baseline, keep the snapshot
+      // baseline entries as offline fallback and let live exceptions override
+      // them; resolution also consults the live baseline flag.
       const base = active.get(providerID) ?? new Map<string, ScopedPolicy>()
       const merged = new Map(base)
       for (const [key, policy] of live.get(providerID) ?? []) merged.set(key, policy)
       active.set(providerID, merged)
+      if (provider.baselineZero === true) baselines.set(providerID, true)
     } else if (providerID === "opencode-go") {
-      // The Go privacy table is exhaustive. Models absent from a complete
-      // live table must not inherit a stale snapshot zero.
+      // The Go models API plus privacy table is exhaustive. Models absent
+      // from a complete live result must not inherit a stale snapshot zero.
       active.set(providerID, live.get(providerID) ?? new Map())
     } else {
       active.set(providerID, live.get(providerID) ?? new Map())
     }
   }
-  return active
+  return { map: active, baselines }
 }
 
-function policyFingerprint(map: PolicyMap): string {
+function policyFingerprint(active: ActivePolicies): string {
   const parts: string[] = []
+  const map = active.map
   const providers = [...map.keys()].sort()
   for (const provider of providers) {
     const policies = [...(map.get(provider)?.entries() ?? [])].sort(([a], [b]) => a.localeCompare(b))
@@ -278,6 +287,11 @@ function policyFingerprint(map: PolicyMap): string {
       parts.push(`${provider}/${key}=${policy.retention}@${policy.validUntil ?? ""}`)
     }
   }
+  const baselines = [...active.baselines.entries()]
+    .filter(([, value]) => value)
+    .map(([provider]) => provider)
+    .sort()
+  parts.push(`baselines=${baselines.join(",")}`)
   return parts.join("|")
 }
 
@@ -296,9 +310,9 @@ export default Plugin.define({
     }
 
     const snapshot = snapshotPolicyMap()
-    let policies: PolicyMap = snapshot
+    let active: ActivePolicies = { map: snapshot, baselines: new Map() }
     let providerData: Record<string, CachedProvider> = {}
-    let lastFingerprint = policyFingerprint(policies)
+    let lastFingerprint = policyFingerprint(active)
     let disposed = false
     let inFlight: Promise<boolean> | undefined
     let abortController: AbortController | undefined
@@ -308,17 +322,20 @@ export default Plugin.define({
     // the safe default, so the user is never left unfiltered while loading.
     registration = await ctx.model.transform((editor) => {
       for (const model of editor.list()) {
-        const policy = resolveRetention(model.providerID, model.id, policies, resolveOptions)
+        const policy = resolveRetention(model.providerID, model.id, active.map, {
+          ...resolveOptions,
+          baselines: active.baselines,
+        })
         if (!isAllowed(policy, options.showUnknown)) {
           editor.remove(model.providerID, model.id)
         }
       }
     })
 
-    async function reloadIfChanged(next: PolicyMap): Promise<boolean> {
+    async function reloadIfChanged(next: ActivePolicies): Promise<boolean> {
       const fingerprint = policyFingerprint(next)
       if (fingerprint === lastFingerprint) return false
-      policies = next
+      active = next
       lastFingerprint = fingerprint
       if (!disposed) {
         try {

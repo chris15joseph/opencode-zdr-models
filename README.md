@@ -93,31 +93,45 @@ Invalid option shapes produce one warning and fall back to the listed default.
 
 - The model transform is registered immediately with a bundled snapshot, before
   any storage or network work, so the first model list is already filtered.
-- Live policies are fetched from the OpenCode Console and Go privacy pages and
+- Go policies are fetched from the public
+  [Go models API](https://opencode.ai/inference/go/v1/models), which publishes
+  machine-readable `go.zdr`/`go.training` flags per model, plus the Go privacy
+  table on the docs page (fetched for conditional footnotes and durations).
+  Console policies are fetched from the OpenCode Console privacy page. Data is
   cached for `refreshHours`. Cache entries older than 30 days are ignored.
-- Both pages are fetched independently. A failed or incomplete page keeps the
-  last-known-good data for that provider.
+- The Console page publishes a catalog-wide baseline ("all models follow a
+  zero-retention policy, with the following exceptions"). When the live page
+  confirms that sentence, models without a published exception are zero;
+  exceptions (free-model training/retention bullets and the
+  OpenAI/Anthropic/Google/Mistral/xAI API families) override it.
+- Each source is fetched independently. A failed or incomplete source keeps the
+  last-known-good data for that provider. On Go, the API and the docs page
+  complement each other: either alone still produces a complete result.
 - If live data is unavailable, the bundled snapshot remains active. A snapshot
   `zero` is trusted for at most 30 days after capture. Once that window ends,
   the model is treated as expired and removed from selection until a live
   policy arrives; `showUnknown: true` does not re-enable it.
 - Training dominates retention: a row marked `Yes`, `Yes*`, or opt-in training
   is hidden even when its retention cell says `0 days`.
+- Any published positive retention other than 0/30 days (7, 14, 55, 60...)
+  is a known non-zero policy (`not-zdr`) and stays hidden even with
+  `showUnknown`.
 - Conditional `0 days*` policies are trusted only inside their published
   validity window. The Go catalog's DeepSeek entries are conditional through
-  **2026-11-30**; an expired or unparseable window is expired and cannot be
+  **2026-12-31**; an expired or unparseable window is expired and cannot be
   selected, even with `showUnknown: true`.
 - The model list reloads only when the resolved policy set changes.
 
-Snapshots were captured **2026-10-31** from
-<https://opencode.ai/docs/console/go#privacy> and
-<https://opencode.ai/docs/console/models#privacy>.
+Snapshots were captured **2026-12-07** from
+<https://opencode.ai/inference/go/v1/models>, <https://opencode.ai/docs/console/go#privacy>
+and <https://opencode.ai/docs/console/models#privacy>.
 
 ## Provider scope
 
-`providers` is a complete replacement list, not an extension. Only the Console
-and Go pages are fetched, so adding another provider without its own policy
-source makes its models `unknown` (hidden by default).
+`providers` is a complete replacement list, not an extension. Only the Go
+models API, the Go docs page, and the Console page are fetched, so adding
+another provider without its own policy source makes its models `unknown`
+(hidden by default).
 
 Local providers (`ollama`, `lmstudio`, `llamacpp`, `vllm`, `mlx`, `localai`,
 `jan`, `koboldcpp`, and common aliases) are left untouched when they are in
@@ -149,7 +163,7 @@ npm run typecheck
 npm test
 ```
 
-The package exports raw TypeScript (`src/index.ts`); OpenCode 2.2.x transpiles
+The package exports raw TypeScript (`src/index.ts`); OpenCode 2.4.x transpiles
 it at load. Plain Node cannot import the installed package from `node_modules`.
 
 ## License

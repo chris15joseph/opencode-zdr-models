@@ -70,6 +70,13 @@ export interface ResolveOptions {
   providers?: readonly string[]
   /** User attestations that a specific provider/model has a ZDR agreement. */
   verifiedZdr?: readonly { providerID: string; modelID: string }[]
+  /**
+   * Per-provider catalog-wide baselines confirmed from live data (Console:
+   * "all models follow a zero-retention policy, with the following
+   * exceptions"). A scoped model without any published policy on a
+   * baseline-true provider resolves to zero; otherwise it stays unknown.
+   */
+  baselines?: ReadonlyMap<string, boolean>
   /** Injectable clock for tests. */
   now?: number
 }
@@ -77,7 +84,7 @@ export interface ResolveOptions {
 export const DEFAULT_PROVIDERS: readonly string[] = ["opencode", "opencode-go"]
 
 /** Bundled snapshot capture date (ISO). */
-export const SNAPSHOT_CAPTURED_AT = "2026-10-31"
+export const SNAPSHOT_CAPTURED_AT = "2026-12-07"
 
 /**
  * Snapshot entries older than this are not trusted to permit a model. They
@@ -137,10 +144,18 @@ export const FAMILY_RULES: readonly {
     reason: "Anthropic APIs retain requests for 30 days (console/models#privacy, console/go#privacy)",
   },
   {
-    providers: ["opencode-go"],
+    providers: ["opencode", "opencode-go"],
     pattern: /^grok-/,
     retention: "30d",
-    reason: "Go privacy table: xAI requests retained 30 days (ZDR would disable the Responses API)",
+    reason:
+      "xAI requests retained 30 days (console/models#privacy xAI APIs bullet; console/go#privacy Grok rows)",
+  },
+  {
+    providers: ["opencode", "opencode-go"],
+    pattern: /^gemini-/,
+    retention: "not-zdr",
+    reason:
+      "Google APIs retain requests up to 55 days for abuse monitoring (console/models#privacy Google APIs bullet; console/go#privacy Gemini 4 Argon row)",
   },
   {
     providers: ["opencode-go"],
@@ -348,6 +363,17 @@ export function resolveRetention(
     }
   }
 
+  // A live-confirmed catalog-wide baseline (Console) means models without a
+  // published exception are zero by the provider's own policy statement.
+  if (options.baselines?.get(provider) === true) {
+    return {
+      retention: "zero",
+      scoped: true,
+      reason:
+        "published privacy baseline (live): all models follow a zero-retention policy with published exceptions, and no exception covers this model",
+    }
+  }
+
   return {
     retention: "unknown",
     scoped: true,
@@ -413,63 +439,44 @@ const GO_CAPTURED = `snapshot ${SNAPSHOT_CAPTURED_AT} (console/go#privacy)`
 /**
  * OpenCode Console snapshot.
  *
- * Console privacy baseline (re-verified 2026-11-02): "All our models ... follow
- * a zero-retention policy and do not use your data for model training, with the
- * following exceptions:". Models not named in that exception list (including
- * Grok and the non-contributor Muse models) are therefore baseline zero. The
- * exceptions below are copied from the live bullets, including the newer
- * Pulse Alpha Free training bullet.
+ * Console privacy baseline (re-verified 2026-12-07): "Our providers follow a
+ * zero-retention policy and do not use your data for model training, with the
+ * following exceptions:". The baseline is now resolved live (catalog-wide) and
+ * this enumeration covers the docs endpoints table as an offline fallback.
+ *
+ * Excluded from the enumeration because a published family exception governs
+ * them: `gpt-*`/`claude-*` (30 days), `gemini-*` (Google APIs, up to 55 days),
+ * `mistral-*` (not ZDR by default), `grok-*` (xAI APIs, 30 days), and
+ * `nemotron-*` (NVIDIA trial endpoints log use). An exact snapshot zero must
+ * never shadow those family rules.
  */
 export const CONSOLE_POLICIES: readonly ScopedPolicy[] = [
-  // OpenAI / Anthropic API exceptions.
-  ...["gpt-6-astra","gpt-6-sol","gpt-6.1-sol","gpt-6-luna","gpt-5.6-sol","gpt-5.6-terra","gpt-5.6-luna","gpt-5.5","gpt-5.5-pro","gpt-5.4","gpt-5.4-pro","gpt-5.4-mini","gpt-5.4-nano","gpt-5.3-codex","gpt-5.3-codex-spark","gpt-5.2","gpt-5.2-codex","gpt-5.1","gpt-5.1-codex","gpt-5.1-codex-max","gpt-5.1-codex-mini","gpt-5","gpt-5-codex","gpt-5-nano"].map((id) =>
+  // OpenAI / Anthropic API exceptions (enumerated per model; family rules
+  // cover future IDs).
+  ...["gpt-6.2-astra","gpt-6.2-sol","gpt-6-astra","gpt-6-sol","gpt-6.1-sol","gpt-6-luna","gpt-5.6-sol","gpt-5.6-terra","gpt-5.6-luna","gpt-5.5","gpt-5.5-pro","gpt-5.4","gpt-5.4-pro","gpt-5.4-mini","gpt-5.4-nano","gpt-5.3-codex","gpt-5.3-codex-spark","gpt-5.2","gpt-5.2-codex","gpt-5.1","gpt-5.1-codex","gpt-5.1-codex-max","gpt-5.1-codex-mini","gpt-5","gpt-5-codex","gpt-5-nano"].map((id) =>
     consolePolicy(id, id, "30d", `OpenAI API exception, 30 days (${CONSOLE_CAPTURED})`),
   ),
-  ...["claude-fable-5-1","claude-fable-5","claude-opus-5-5","claude-opus-5","claude-opus-4-8","claude-opus-4-7","claude-opus-4-6","claude-opus-4-5","claude-sonnet-5-5","claude-sonnet-5","claude-sonnet-4-6","claude-sonnet-4-5","claude-haiku-5-5","claude-haiku-4-5"].map((id) =>
+  ...["claude-fable-5-2","claude-fable-5-1","claude-fable-5","claude-opus-5-5","claude-opus-5","claude-opus-4-8","claude-opus-4-7","claude-opus-4-6","claude-opus-4-5","claude-sonnet-5-5","claude-sonnet-5","claude-sonnet-4-6","claude-sonnet-4-5","claude-haiku-5-5","claude-haiku-4-5"].map((id) =>
     consolePolicy(id, id, "30d", `Anthropic API exception, 30 days (${CONSOLE_CAPTURED})`),
   ),
 
-  // Mistral is an explicit exception. ZDR is opt-in/paid and requires a
-  // verified agreement; never infer it from a docs link.
-  consolePolicy(
-    "mistral-large-4",
-    "Mistral Large 4",
-    "not-zdr",
-    `Console privacy exception: Mistral inputs are not used for training, but data is retained under Mistral's Data Retention Policy; ZDR requires an opt-in/verified agreement (${CONSOLE_CAPTURED})`,
-  ),
-
-  // Baseline-zero catalog models.
-  ...["gemini-4-argon","gemini-3.8-flash","gemini-3.7-flash","gemini-3.6-flash","gemini-3.5-flash","gemini-3.5-flash-lite","gemini-3.1-pro","gemini-3-flash","glm-5.3-flash","glm-5.3-flash-free","glm-5.3","glm-5.2","glm-5.1","glm-5","kimi-k3.1-pro","kimi-k3","kimi-k2.7-code","kimi-k2.6","kimi-k2.5","qwen3.8-max","qwen3.8-flash","qwen3.7-plus","qwen3.6-plus","qwen3.5-plus","minimax-m3.1-flash","minimax-m3","minimax-m2.7","minimax-m2.5","mimo-v2.6-pro","mimo-v2.6-flash","mimo-v2.5-pro","mimo-v2.5","longcat-2.0","step-5-preview","hy4-preview","hy3","jev-1.13","jev-1.13-free"].map((id) =>
-    consolePolicy(id, id, "zero", `Console privacy baseline: zero retention, no training exception listed (${CONSOLE_CAPTURED})`),
-  ),
-
-  // Console baseline zero for Grok and non-contributor Muse models. Re-verified
-  // against the live exception list on 2026-11-02: neither appears there.
-  ...["grok-4.7","grok-4.6","grok-4.5","grok-build-0.1"].map((id) =>
-    consolePolicy(id, id, "zero", `Console privacy baseline: zero retention; no Grok exception is listed for Console (${CONSOLE_CAPTURED}, re-verified 2026-11-02)`),
-  ),
-  ...["muse-wonder-1.0","muse-spark-1.3","muse-spark-1.2"].map((id) =>
-    consolePolicy(id, id, "zero", `Console privacy baseline: zero retention; only the Go contributor variants are Not ZDR (${CONSOLE_CAPTURED}, re-verified 2026-11-02)`),
-  ),
-
-  // DeepSeek Console baseline (free Console model and any Console exposure).
-  consolePolicy("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "zero", `Console privacy baseline: zero retention (${CONSOLE_CAPTURED}); Go footnote requires the Global region and a current ZDR agreement`, { conditions: "Global region; ZDR agreement must be current" }),
-  consolePolicy("deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash Free", "zero", `Console free model: zero-retention provider, no training (${CONSOLE_CAPTURED})`),
-  consolePolicy("deepseek-v4-pro", "DeepSeek V4 Pro", "zero", `Console privacy baseline: zero retention (${CONSOLE_CAPTURED}); Go footnote requires the Global region and a current ZDR agreement`, { conditions: "Global region; ZDR agreement must be current" }),
-
-  // Console exceptions with training.
+  // Free-model exceptions from the live bullets.
   consolePolicy("big-pickle", "Big Pickle", "training", `Console free-model exception: collected data may be used to improve the model (${CONSOLE_CAPTURED})`),
-  consolePolicy("pulse-alpha-free", "Pulse Alpha Free", "training", `Console free-model exception: collected data may be retained and used to improve the model (${CONSOLE_CAPTURED}; live re-check 2026-11-02)`),
+  consolePolicy("tidepool-alpha-free", "Tidepool Alpha Free", "training", `Console free-model exception: collected data is retained and used to improve the model (${CONSOLE_CAPTURED})`),
+  consolePolicy("seaglass-alpha-free", "Seaglass Alpha Free", "training", `Console free-model exception: collected data is retained and used to improve the model (${CONSOLE_CAPTURED})`),
+  consolePolicy("iceman-free", "Iceman Free", "training", `Console free-model exception: collected data is retained and used to improve the model (${CONSOLE_CAPTURED})`),
   consolePolicy("flint-40b-free", "Flint 40B Free", "training", `Console free-model exception: training plus 30-day retention; training dominates (${CONSOLE_CAPTURED})`),
-  consolePolicy("mimo-v2.6-flash-free", "MiMo-V2.6-Flash Free", "training", `Console free-model exception: collected data may be used to improve the model (${CONSOLE_CAPTURED})`),
-
-  // NVIDIA trial endpoints.
-  ...["nemotron-3-ultra-free","nemotron-3.5-lightning-free","nemotron-3.5-super-vl-free"].map((id) =>
+  consolePolicy("tinsel-alpha-free", "Tinsel Alpha Free", "30d", `Console free-model exception: not used for training, retained for 30 days (${CONSOLE_CAPTURED})`),
+  consolePolicy("subq-savant-1.4-free", "SubQ Savant 1.4 Free", "not-zdr", `Console free-model exception: not used for training, but requests are retained and may be reviewed for misuse (${CONSOLE_CAPTURED})`),
+  ...["nemotron-3.5-lightning-free","nemotron-3.5-super-vl-free"].map((id) =>
     consolePolicy(id, id, "not-zdr", `Console privacy exception: NVIDIA trial endpoint logs use for security and product improvement (${CONSOLE_CAPTURED})`),
   ),
 
-  // Beam Free: 30-day retention for safety.
-  consolePolicy("beam-free", "Beam Free", "30d", `Console privacy exception: retained for 30 days for safety reasons (${CONSOLE_CAPTURED})`),
+  // Baseline-zero catalog models (docs endpoints table minus exceptions and
+  // family-covered prefixes).
+  ...["amazon-ergo-1.0","bge-m3","codestral-embed","cohere-embed-v5-fast","cohere-embed-v5-pro","deepseek-v4-pro","deepseek-v4.1-flash","deepseek-v4.1-flash-free","deepseek-v4.1-flash-ultra-fast","glm-5.3","glm-5.3-flash","hy4-flash-free","jev-1.13","jev-1.13-free","jev-1.14","kimi-k2.5","kimi-k2.6","kimi-k3","kimi-k3.1-pro","mimo-v2.6-flash-free","minimax-m2.5","minimax-m2.7","minimax-m3","muse-ember-1.0","muse-spark-1.2","muse-spark-1.3","muse-wonder-1.0","qwen3-embedding-8b","qwen3.5-plus","qwen3.6-plus","qwen3.8-flash","qwen3.8-max","text-embedding-3-large","text-embedding-3-small","voyage-4","voyage-code-4"].map((id) =>
+    consolePolicy(id, id, "zero", `Console privacy baseline: zero retention, no training exception listed (${CONSOLE_CAPTURED})`),
+  ),
 
   // Family-level Console exceptions, also usable when the catalog adds variants.
   consolePolicy("*", "OpenAI APIs", "30d", `Console privacy exception: OpenAI requests retained for 30 days (${CONSOLE_CAPTURED})`, { family: "gpt" }),
@@ -478,26 +485,25 @@ export const CONSOLE_POLICIES: readonly ScopedPolicy[] = [
 ]
 
 /**
- * OpenCode Go snapshot. The Go privacy table is exhaustive: models absent from
- * a complete live table are treated as unknown (fail closed), not as zero.
+ * OpenCode Go snapshot. Sources: the public models API (`go.zdr`/`go.training`
+ * per model) and the docs privacy table. Models absent from both are treated
+ * as unknown (fail closed), not as zero. The Go privacy table is exhaustive;
+ * a complete live result replaces the snapshot entirely.
  */
 export const GO_POLICIES: readonly ScopedPolicy[] = [
-  ...["grok-4.7","grok-4.6","grok-4.5","grok-build-0.1"].map((id) =>
+  ...["grok-4.7","gpt-6-luna","gpt-5.6-luna","claude-haiku-5-5","beam-contributor"].map((id) =>
     goPolicy(id, id, "30d", `Go privacy table: 30 days (${GO_CAPTURED})`),
   ),
-  ...["gpt-6-luna","gpt-5.6-luna"].map((id) =>
-    goPolicy(id, id, "30d", `Go privacy table: 30 days; abuse-monitoring logs retained up to 30 days (${GO_CAPTURED})`),
+  ...["glm-5.3-flash","glm-5.4","glm-5.3","kimi-k3.1-pro","kimi-k3","longcat-2.5","mimo-v2.6-pro","mimo-v2.6-flash","qwen4-max","qwen3.8-max","qwen3.8-flash","qwen3.7-plus","minimax-m4","minimax-m3.1-flash","minimax-m3","hy4","hy4-flash","step-5","jev-1.14"].map((id) =>
+    goPolicy(id, id, "zero", `Go privacy table and models API: 0 days, no training (${GO_CAPTURED})`),
   ),
-  goPolicy("claude-haiku-5-5", "Claude Haiku 5.5", "30d", `Go privacy table: 30 days per Anthropic's Data Policies (${GO_CAPTURED})`),
-  ...["gemini-4-argon","glm-5.3-flash","glm-5.3","glm-5.2","kimi-k3.1-pro","kimi-k3","kimi-k2.7-code","longcat-2.0","mimo-v2.6-pro","mimo-v2.6-flash","mimo-v2.5-pro","mimo-v2.5","qwen3.8-max","qwen3.8-flash","qwen3.7-plus","minimax-m3.1-flash","minimax-m3","hy4-preview","hy3","step-5-preview"].map((id) =>
-    goPolicy(id, id, "zero", `Go privacy table: 0 days, training not used (${GO_CAPTURED})`),
+  goPolicy("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "zero", `Go privacy table: 0 days*; footnote requires the Global region and a current ZDR agreement valid through December 31, 2026 (${GO_CAPTURED})`, { validUntil: "2026-12-31", conditions: "Global region; ZDR agreement renewed monthly" }),
+  goPolicy("deepseek-v4-pro", "DeepSeek V4 Pro", "zero", `Go privacy table: 0 days*; footnote requires the Global region and a current ZDR agreement valid through December 31, 2026 (${GO_CAPTURED})`, { validUntil: "2026-12-31", conditions: "Global region; ZDR agreement renewed monthly" }),
+  ...["muse-spark-1.3-contributor","muse-spark-1.2-contributor","iceman-contributor-free"].map((id) =>
+    goPolicy(id, id, "not-zdr", `Go privacy table: Not ZDR; trains on request data (${GO_CAPTURED})`),
   ),
-  goPolicy("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "zero", `Go privacy table: 0 days*; footnote requires the Global region and a current ZDR agreement valid through 2026-11-30 (${GO_CAPTURED})`, { validUntil: "2026-11-30", conditions: "Global region; ZDR agreement renewed monthly" }),
-  goPolicy("deepseek-v4-pro", "DeepSeek V4 Pro", "zero", `Go privacy table: 0 days*; footnote requires the Global region and a current ZDR agreement valid through 2026-11-30 (${GO_CAPTURED})`, { validUntil: "2026-11-30", conditions: "Global region; ZDR agreement renewed monthly" }),
-  goPolicy("muse-spark-1.3-contributor", "Muse Spark 1.3 Contributor", "not-zdr", `Go privacy table: Not ZDR; training=Yes (${GO_CAPTURED})`),
-  goPolicy("muse-spark-1.2-contributor", "Muse Spark 1.2 Contributor", "not-zdr", `Go privacy table: Not ZDR; training=Yes (${GO_CAPTURED})`),
-  goPolicy("iceman-contributor-free", "Iceman Contributor Free", "not-zdr", `Go privacy table: Not ZDR; training=Yes (${GO_CAPTURED})`),
-  goPolicy("beam-free", "Beam Free", "30d", `Go privacy table: 30 days (${GO_CAPTURED})`),
+  goPolicy("subq-savant-1.4-free", "SubQ Savant 1.4 Free", "not-zdr", `Go privacy table: Not ZDR; requests are retained and may be reviewed for misuse (${GO_CAPTURED})`),
+  goPolicy("gemini-4-argon", "Gemini 4 Argon", "not-zdr", `Go privacy table: retained up to 55 days for abuse monitoring (${GO_CAPTURED})`),
 ]
 
 /** Snapshot lookup used when callers do not pass an explicit policy map. */
