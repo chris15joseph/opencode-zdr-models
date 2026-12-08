@@ -1,0 +1,48 @@
+name: publish
+
+on:
+  push:
+    tags: ["v*"]
+
+# OIDC trusted publishing: `id-token: write` lets the npm CLI authenticate as
+# this exact workflow (configured on npmjs.com under package settings →
+# Trusted Publisher). No npm token is stored in this repository. Provenance
+# attestations are generated automatically for this public package.
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest # GitHub-hosted runners only; OIDC does not work on self-hosted runners
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24" # trusted publishing needs npm >= 11.5.1 / Node >= 22.14.0
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false # never use caching in release builds
+      - name: Install from lockfile
+        run: npm ci
+      - name: Verify tag matches package version
+        run: |
+          node - <<'NODE'
+          const pkg = require("./package.json")
+          if (`v${pkg.version}` !== process.env.GITHUB_REF_NAME) {
+            console.error(`tag ${process.env.GITHUB_REF_NAME} does not match package.json version ${pkg.version}`)
+            process.exit(1)
+          }
+          console.log(`tag ${process.env.GITHUB_REF_NAME} matches package.json version ${pkg.version}`)
+          NODE
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      - name: Pack dry run
+        run: npm pack --dry-run
+      - name: Publish (OIDC; provenance is automatic)
+        run: npm publish --access public
