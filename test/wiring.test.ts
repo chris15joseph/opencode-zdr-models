@@ -613,6 +613,9 @@ test("hideRetaining/hideTraining options drive the model transform", async () =>
       [{ hideRetaining: true, hideTraining: true }, ["opencode/big-pickle", "opencode/gpt-5"]],
       // Neither selected: nothing is filtered.
       [{ hideRetaining: false, hideTraining: false }, []],
+      // "Allow <= 30 days, never train": 30-day gpt-5 passes the threshold,
+      // the trainer stays hidden, the zero-retention model passes.
+      [{ maxRetentionDays: 30, hideTraining: true }, ["opencode/big-pickle"]],
     ]
 
     for (const [options, expected] of cases) {

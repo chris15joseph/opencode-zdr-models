@@ -77,6 +77,7 @@ Use the object form to configure the plugin:
         "showUnknown": false,
         "hideRetaining": true,
         "hideTraining": false,
+        "maxRetentionDays": 0,
         "refreshHours": 12,
         "providers": ["opencode", "opencode-go"],
         "verifiedZdr": [
@@ -93,13 +94,16 @@ Use the object form to configure the plugin:
 | `showUnknown` | `false` | Also show scoped models with no published policy. Never shows expired conditional zeros or stale snapshot zeros, and never widens `30d`, `not-zdr`, or `training`. |
 | `hideRetaining` | `true` | **"Retaining your data" filter.** Hide scoped models that keep request data (anything not `0 days`, plus published training policies). Set to `false` to stop filtering on retention. |
 | `hideTraining` | `false` | **"Training on your data" filter.** Hide scoped models published as training on request data, regardless of retention. Opt-in. |
+| `maxRetentionDays` | `0` | Retention threshold (days) for the `hideRetaining` filter. `0` keeps the original zero-retention-only behavior; `30` also allows models whose published retention is 30 days. Only the 0-day and 30-day policies are recognized as durations: `not-zdr` (any other published duration such as 55 days, or an unpublished one) never passes at any threshold. |
 | `refreshHours` | `12` | Cache TTL and refresh interval, clamped to `1..596` hours. |
 | `providers` | `["opencode", "opencode-go"]` | Complete list of provider IDs to filter. Replaces the default list. |
 | `verifiedZdr` | `[]` | Exact `{ providerID, modelID }` pairs covered by a confirmed ZDR/opt-out agreement. User attestation only; nothing verifies it against provider docs or your account. |
 
 The two privacy distinctions are independent filters:
 
-- `hideRetaining` filters on **retaining your data** (the retention axis).
+- `hideRetaining` filters on **retaining your data** (the retention axis),
+  bounded by `maxRetentionDays` (default `0` — only `0 days`; set `30` to
+  also allow published 30-day retention).
 - `hideTraining` filters on **training on your data** (the training axis).
 - When **both** are selected, a model must pass **both** filters — the
   intersection, i.e. the smaller subset of the two. With the defaults

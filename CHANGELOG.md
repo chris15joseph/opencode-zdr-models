@@ -5,6 +5,43 @@ All notable changes to `opencode-zdr-models` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`maxRetentionDays` option (default `0`)** — retention threshold in days
+  for the `hideRetaining` filter. `0` keeps the original
+  zero-retention-only behavior; `30` also allows models whose published
+  retention is 30 days. Only the published 0-day and 30-day policies are
+  recognized as durations: `not-zdr` (any other published duration such as
+  Google's 55 days, or an unpublished one) can never be confirmed within the
+  threshold and stays hidden at any value. Invalid values warn and fall
+  back to `0`.
+
+### Changed
+
+- **Go docs durations refine the API's coarse `zdr` flag.** When the API
+  says a model retains data (`zdr: false`, duration unstated) and the Go
+  docs privacy row publishes exactly `30 days`, the merged classification
+  is now `30d` — both sides agree the data is retained, so the published
+  duration is precision, not widening. This is what `maxRetentionDays`
+  evaluates, so the 30-day OpenAI/Anthropic/xAI models classify the same
+  way on both providers. A docs `0 days` claim against an API non-zero
+  signal still never survives (worst wins), and training still dominates.
+
+### Security
+
+- **`@opencode/plugin` force-bumped `2.4.5` → `2.5.1`** via
+  `npm audit fix --force` (the plain fix changed nothing): all 3 critical
+  advisories (`cross-spawn` Windows command/argument injection) and the
+  dependent high/moderate paths are cleared — 17 vulnerabilities
+  (13 moderate, 1 high, 3 critical) → 16 (15 moderate, 1 high), all
+  upstream "No fix available" (`glob`/`minimatch`/`tar` in the transitive
+  pacote/npm install stack, host-provided and never exercised by this
+  plugin). Functionality on the new pin verified by the full test matrix and
+  a live fetch/resolve smoke; the CI pack smoke pin check now tracks
+  `2.5.1`. Details in `RELEASE.md`.
+
 ## [1.2.0] - 2026-12-14
 
 Model policies now carry the two published privacy distinctions as separate

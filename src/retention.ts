@@ -467,6 +467,15 @@ export interface AllowOptions {
    * request data. Defaults to `false` (opt-in).
    */
   hideTraining?: boolean
+  /**
+   * Retention threshold for the "retaining your data" filter, in days
+   * (default 0 = the original zero-retention-only behavior). Only the
+   * published 0-day and 30-day policies are recognized as durations: a
+   * `not-zdr` policy (a non-0/30 duration such as 55 days, or an
+   * unpublished one) can never be confirmed `<= maxRetentionDays` and stays
+   * hidden at any threshold.
+   */
+  maxRetentionDays?: number
 }
 
 /**
@@ -483,6 +492,12 @@ export function isAllowed(policy: ResolvedRetention, options: boolean | AllowOpt
   const showUnknown = opts.showUnknown === true
   const hideRetaining = opts.hideRetaining !== false
   const hideTraining = opts.hideTraining === true
+  const maxRetentionDays =
+    typeof opts.maxRetentionDays === "number" &&
+    Number.isFinite(opts.maxRetentionDays) &&
+    opts.maxRetentionDays >= 0
+      ? opts.maxRetentionDays
+      : 0
 
   // Only an explicit out-of-scope/local marker bypasses filtering.
   if (policy.scoped === false) return true
@@ -492,9 +507,13 @@ export function isAllowed(policy: ResolvedRetention, options: boolean | AllowOpt
 
   const trains = trainingSignal(policy)
 
-  // "Retaining your data" axis.
+  // "Retaining your data" axis, bounded by the published retention threshold.
   if (hideRetaining) {
-    if (policy.retention === "30d" || policy.retention === "not-zdr") return false
+    // A 30-day policy only passes when the threshold allows it (default 0).
+    if (policy.retention === "30d" && maxRetentionDays < 30) return false
+    // `not-zdr` is a non-0/30 duration (e.g. 55 days) or an unpublished one:
+    // it can never be confirmed <= the threshold, at any threshold value.
+    if (policy.retention === "not-zdr") return false
     // A dominant training signal is a known policy, never an unknown one:
     // showUnknown never widens it (training dominates retention).
     if (policy.retention === "training") return false

@@ -517,8 +517,9 @@ test("partial source failure applies the successful provider and keeps the other
 
   const active = buildActivePolicyMap(result.providers, snapshotPolicyMap())
   assert.equal(resolveRetention("opencode-go", "kimi-k3", active.map, { now: FRESH }).retention, "zero")
-  // The API publishes Grok as not ZDR; the docs 30-day row cannot widen it.
-  assert.equal(resolveRetention("opencode-go", "grok-4.7", active.map, { now: FRESH }).retention, "not-zdr")
+  // The API's zdr=false only says "retains"; the docs row publishes the
+  // duration (30 days), which is the precise truth both sides agree on.
+  assert.equal(resolveRetention("opencode-go", "grok-4.7", active.map, { now: FRESH }).retention, "30d")
   // Console page failed, so its snapshot baseline still applies.
   assert.equal(resolveRetention("opencode", "grok-4.7", active.map, { now: FRESH }).retention, "30d")
   assert.equal(resolveRetention("opencode", "gpt-5", active.map, { now: FRESH }).retention, "30d")
@@ -733,6 +734,40 @@ test("option validation clamps refreshHours and validates providers/verifiedZdr"
   }
 })
 
+test("maxRetentionDays allows published 30-day retention without widening anything else", () => {
+  const zero = resolveRetention("opencode-go", "kimi-k3", undefined, { now: FRESH })
+  const thirty = resolveRetention("opencode-go", "grok-4.7", undefined, { now: FRESH })
+  const notZdr = resolveRetention("opencode-go", "gemini-4-argon", undefined, { now: FRESH })
+  const trainer = resolveRetention("opencode", "big-pickle")
+  const unknown = resolveRetention("opencode", "never-published")
+  assert.equal(thirty.retention, "30d")
+  assert.equal(notZdr.retention, "not-zdr", "55 days is not a confirmable <= threshold")
+
+  // The user-facing "allow <= 30 days, never train" profile.
+  const allow30 = { showUnknown: false, maxRetentionDays: 30, hideTraining: true }
+  assert.equal(isAllowed(zero, allow30), true)
+  assert.equal(isAllowed(thirty, allow30), true, "published 30-day retention passes at threshold 30")
+  assert.equal(isAllowed(notZdr, allow30), false, "55-day/not-zdr never passes")
+  assert.equal(isAllowed(trainer, allow30), false, "the training filter hides trainers")
+  assert.equal(isAllowed(unknown, allow30), false)
+
+  // A threshold below 30 keeps 30-day models hidden; zero always passes.
+  const allow15 = { showUnknown: false, maxRetentionDays: 15 }
+  assert.equal(isAllowed(thirty, allow15), false)
+  assert.equal(isAllowed(zero, allow15), true)
+
+  // The default threshold (0) is the original zero-retention-only behavior.
+  assert.equal(isAllowed(thirty, { showUnknown: false, hideTraining: true }), false)
+
+  // No threshold value and no showUnknown ever widens not-zdr or training.
+  assert.equal(isAllowed(notZdr, { showUnknown: true, maxRetentionDays: 365 }), false)
+  assert.equal(isAllowed(trainer, { showUnknown: true, maxRetentionDays: 365, hideTraining: true }), false)
+
+  // Invalid thresholds fall back to 0 instead of throwing.
+  assert.equal(isAllowed(thirty, { showUnknown: false, maxRetentionDays: Number.NaN }), false)
+  assert.equal(isAllowed(thirty, { showUnknown: false, maxRetentionDays: -5 }), false)
+})
+
 test("hideRetaining/hideTraining validate as booleans with safe defaults", () => {
   const defaults = validateOptions(undefined)
   assert.equal(defaults.hideRetaining, true, "retention filter defaults on (original behavior)")
@@ -742,17 +777,27 @@ test("hideRetaining/hideTraining validate as booleans with safe defaults", () =>
   assert.equal(toggled.hideRetaining, false)
   assert.equal(toggled.hideTraining, true)
 
+  assert.equal(validateOptions(undefined).maxRetentionDays, 0, "threshold defaults to zero-retention-only")
+  assert.equal(validateOptions({ maxRetentionDays: 30 }).maxRetentionDays, 30)
+  assert.equal(validateOptions({ maxRetentionDays: 0.5 }).maxRetentionDays, 0.5)
+
   const originalWarn = console.warn
   const warnings: string[] = []
   console.warn = (...args: unknown[]) => {
     warnings.push(args.map(String).join(" "))
   }
   try {
-    const invalid = validateOptions({ hideRetaining: "yes", hideTraining: 1 })
+    const invalid = validateOptions({
+      hideRetaining: "yes",
+      hideTraining: 1,
+      maxRetentionDays: "30",
+    })
     assert.equal(invalid.hideRetaining, true)
     assert.equal(invalid.hideTraining, false)
+    assert.equal(invalid.maxRetentionDays, 0)
     assert.ok(warnings.some((warning) => warning.includes("hideRetaining")))
     assert.ok(warnings.some((warning) => warning.includes("hideTraining")))
+    assert.ok(warnings.some((warning) => warning.includes("maxRetentionDays")))
   } finally {
     console.warn = originalWarn
   }

@@ -24,6 +24,11 @@
  *                            zero-retention-only behavior)
  *   - hideTraining: boolean  "training on your data" filter: hide models that
  *                            train on request data (default false, opt-in)
+ *   - maxRetentionDays: number  retention threshold in days for the
+ *                            "retaining your data" filter (default 0 — only
+ *                            0-day models; 30 also allows published 30-day
+ *                            policies; `not-zdr`/unpublished durations never
+ *                            pass at any threshold)
  *   - refreshHours: number   cache TTL / refresh interval (default 12,
  *                            clamped to 1..596 hours)
  *   - providers: string[]    providers to filter (default
@@ -61,6 +66,7 @@ interface Options {
   showUnknown?: boolean
   hideRetaining?: boolean
   hideTraining?: boolean
+  maxRetentionDays?: number
   refreshHours?: number
   providers?: string[]
   verifiedZdr?: { providerID: string; modelID: string }[]
@@ -70,6 +76,7 @@ export interface ValidatedOptions {
   showUnknown: boolean
   hideRetaining: boolean
   hideTraining: boolean
+  maxRetentionDays: number
   refreshHours: number
   providers: string[]
   verifiedZdr: { providerID: string; modelID: string }[]
@@ -124,6 +131,17 @@ export function validateOptions(raw: unknown): ValidatedOptions {
     else warnings.push(`hideTraining must be a boolean; ignoring ${JSON.stringify(options.hideTraining)}`)
   }
 
+  // Retention threshold in days (default 0 = zero-retention-only).
+  let maxRetentionDays = 0
+  if (options.maxRetentionDays !== undefined) {
+    const value = options.maxRetentionDays
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      maxRetentionDays = value
+    } else {
+      warnings.push(`maxRetentionDays must be a finite number >= 0; using 0`)
+    }
+  }
+
   let refreshHours = 12
   if (options.refreshHours !== undefined) {
     const value = options.refreshHours
@@ -172,7 +190,7 @@ export function validateOptions(raw: unknown): ValidatedOptions {
   if (warnings.length > 0) {
     console.warn(`[zdr-models] ${warnings.join("; ")}`)
   }
-  return { showUnknown, hideRetaining, hideTraining, refreshHours, providers, verifiedZdr }
+  return { showUnknown, hideRetaining, hideTraining, maxRetentionDays, refreshHours, providers, verifiedZdr }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -363,6 +381,7 @@ export default Plugin.define({
             showUnknown: options.showUnknown,
             hideRetaining: options.hideRetaining,
             hideTraining: options.hideTraining,
+            maxRetentionDays: options.maxRetentionDays,
           })
         ) {
           editor.remove(model.providerID, model.id)

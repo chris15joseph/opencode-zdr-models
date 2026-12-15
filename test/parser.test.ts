@@ -744,6 +744,42 @@ test("partial parse keeps the successful provider and marks the empty one incomp
   )
 })
 
+test("mergeGoPolicies: docs durations refine the API flag but never widen it", async () => {
+  // Flip the API's deepseek zdr flag to false (the live API's Dec-14 state)
+  // while the docs still publish the conditional "0 days*" row.
+  const payload = JSON.parse(goApiJson) as {
+    data: Array<{ id: string; go?: { zdr?: boolean } }>
+  }
+  const deepseek = payload.data.find((item) => item.id === "deepseek-v4.1-flash")
+  assert.ok(deepseek?.go)
+  deepseek.go.zdr = false
+  const flipped = JSON.stringify(payload)
+
+  const fakeFetch = async (input: string | URL | Request): Promise<Response> => {
+    const url = String(input)
+    if (url.startsWith(GO_MODELS_API_URL)) return new Response(flipped)
+    if (url.startsWith(GO_PAGE_URL)) return new Response(goHtml)
+    return new Response(modelsHtml)
+  }
+  const result = await fetchRetentionPolicies(fakeFetch as typeof fetch)
+  const goPolicies = result.providers["opencode-go"].policies
+
+  // A docs "0 days*" claim never widens an API non-zero signal.
+  const deepseekPolicy = goPolicies.find((policy) => policy.modelID === "deepseek-v4.1-flash")
+  assert.equal(deepseekPolicy?.retention, "not-zdr")
+
+  // But when both sides agree the data is retained, the docs row supplies
+  // the published duration: this is what maxRetentionDays evaluates.
+  const grok = goPolicies.find((policy) => policy.modelID === "grok-4.7")
+  assert.equal(grok?.retention, "30d", "api zdr=false + docs 30 days = the published 30-day duration")
+
+  // The API zero for kimi is unchanged, and training still dominates.
+  const kimi = goPolicies.find((policy) => policy.modelID === "kimi-k3")
+  assert.equal(kimi?.retention, "zero")
+  const muse = goPolicies.find((policy) => policy.modelID === "muse-spark-1.3-contributor")
+  assert.equal(muse?.retention, "training")
+})
+
 test("fetchRetentionPolicies de-duplicates by provider/model with worst-signal merge", async () => {
   const duplicated = goHtml.replace(
     "<tr><td>Kimi K3</td><td>0 days</td></tr>",

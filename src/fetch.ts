@@ -1196,11 +1196,31 @@ async function fetchGoProvider(
 }
 
 /**
+ * Merge the API's coarse retention classification with the docs row's
+ * published duration.
+ *
+ * The API's `zdr` flag distinguishes only zero vs non-zero retention; the
+ * docs publish the duration. When one side says `not-zdr` (retains,
+ * duration unstated) and the other publishes exactly 30 days, both agree
+ * the data is retained and the published duration is the precise truth —
+ * this is precision, not widening, and it is what `maxRetentionDays`
+ * evaluates against. A docs claim of `zero` against an API non-zero signal
+ * IS a widening and never survives (worst wins), as does a dominant
+ * training signal.
+ */
+function mergeRetention(api: Retention, doc: Retention): Retention {
+  if ((api === "not-zdr" && doc === "30d") || (api === "30d" && doc === "not-zdr")) return "30d"
+  return worstRetention(api, doc) ?? api
+}
+
+/**
  * Merge docs-table policies with API policies per model ID.
  *
  * Docs rows carry the richer published detail (durations, conditional
- * windows); the API is the authoritative classification. The worst signal
- * wins, and a conditional window only survives when the merged classification
+ * windows); the API is the authoritative zero/non-zero and training
+ * classification. The worst signal wins on everything except the
+ * not-zdr/30-day pair, where the published duration is the precise truth,
+ * and a conditional window only survives when the merged classification
  * is still zero.
  */
 function mergeGoPolicies(
@@ -1217,7 +1237,7 @@ function mergeGoPolicies(
       merged.push(api)
       continue
     }
-    const retention = worstRetention(api.retention, doc.retention) ?? api.retention
+    const retention = mergeRetention(api.retention, doc.retention)
     const training =
       api.training === true || doc.training === true
         ? true
