@@ -19,6 +19,11 @@
  * Options (set in opencode.jsonc under `plugins`):
  *   - showUnknown: boolean   also list scoped models with no published policy
  *                            (default false — strict: unknown is not "0 days")
+ *   - hideRetaining: boolean "retaining your data" filter: hide models that
+ *                            keep request data (default true — the original
+ *                            zero-retention-only behavior)
+ *   - hideTraining: boolean  "training on your data" filter: hide models that
+ *                            train on request data (default false, opt-in)
  *   - refreshHours: number   cache TTL / refresh interval (default 12,
  *                            clamped to 1..596 hours)
  *   - providers: string[]    providers to filter (default
@@ -26,6 +31,10 @@
  *                            left untouched
  *   - verifiedZdr: {providerID, modelID}[]  user attestations for a confirmed
  *                            Mistral/other ZDR agreement. Never auto-detected.
+ *
+ * The two filters combine as an intersection: with both selected a model must
+ * pass both (the smaller subset of the two), and with neither selected every
+ * in-scope model is listed (expired ZDR claims are still never selectable).
  */
 
 import { Plugin } from "@opencode/plugin"
@@ -43,13 +52,15 @@ import {
 } from "./retention.ts"
 
 export const CACHE_KEY = "policies/v2"
-export const CACHE_VERSION = 3
+export const CACHE_VERSION = 4
 export const CACHE_MAX_AGE_MS = 30 * 86_400_000
 export const MIN_REFRESH_HOURS = 1
 export const MAX_REFRESH_HOURS = 596
 
 interface Options {
   showUnknown?: boolean
+  hideRetaining?: boolean
+  hideTraining?: boolean
   refreshHours?: number
   providers?: string[]
   verifiedZdr?: { providerID: string; modelID: string }[]
@@ -57,6 +68,8 @@ interface Options {
 
 export interface ValidatedOptions {
   showUnknown: boolean
+  hideRetaining: boolean
+  hideTraining: boolean
   refreshHours: number
   providers: string[]
   verifiedZdr: { providerID: string; modelID: string }[]
@@ -95,6 +108,20 @@ export function validateOptions(raw: unknown): ValidatedOptions {
   if (options.showUnknown !== undefined) {
     if (typeof options.showUnknown === "boolean") showUnknown = options.showUnknown
     else warnings.push(`showUnknown must be a boolean; ignoring ${JSON.stringify(options.showUnknown)}`)
+  }
+
+  // "Retaining your data" filter: default on (the original ZDR-only behavior).
+  let hideRetaining = true
+  if (options.hideRetaining !== undefined) {
+    if (typeof options.hideRetaining === "boolean") hideRetaining = options.hideRetaining
+    else warnings.push(`hideRetaining must be a boolean; ignoring ${JSON.stringify(options.hideRetaining)}`)
+  }
+
+  // "Training on your data" filter: opt-in, default off.
+  let hideTraining = false
+  if (options.hideTraining !== undefined) {
+    if (typeof options.hideTraining === "boolean") hideTraining = options.hideTraining
+    else warnings.push(`hideTraining must be a boolean; ignoring ${JSON.stringify(options.hideTraining)}`)
   }
 
   let refreshHours = 12
@@ -145,7 +172,7 @@ export function validateOptions(raw: unknown): ValidatedOptions {
   if (warnings.length > 0) {
     console.warn(`[zdr-models] ${warnings.join("; ")}`)
   }
-  return { showUnknown, refreshHours, providers, verifiedZdr }
+  return { showUnknown, hideRetaining, hideTraining, refreshHours, providers, verifiedZdr }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -154,14 +181,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isScopedPolicy(value: unknown): value is ScopedPolicy {
   if (!isRecord(value)) return false
-  return (
-    typeof value.providerID === "string" &&
-    typeof value.modelID === "string" &&
-    typeof value.name === "string" &&
-    typeof value.reason === "string" &&
-    typeof value.retention === "string" &&
-    RETENTIONS.includes(value.retention as Retention)
-  )
+  if (
+    typeof value.providerID !== "string" ||
+    typeof value.modelID !== "string" ||
+    typeof value.name !== "string" ||
+    typeof value.reason !== "string" ||
+    typeof value.retention !== "string" ||
+    !RETENTIONS.includes(value.retention as Retention)
+  ) {
+    return false
+  }
+  // The training axis is optional but must be a boolean when present.
+  return value.training === undefined || typeof value.training === "boolean"
 }
 
 function normalizedID(value: string): string {
@@ -284,7 +315,7 @@ function policyFingerprint(active: ActivePolicies): string {
   for (const provider of providers) {
     const policies = [...(map.get(provider)?.entries() ?? [])].sort(([a], [b]) => a.localeCompare(b))
     for (const [key, policy] of policies) {
-      parts.push(`${provider}/${key}=${policy.retention}@${policy.validUntil ?? ""}`)
+      parts.push(`${provider}/${key}=${policy.retention}:${policy.training ?? ""}@${policy.validUntil ?? ""}`)
     }
   }
   const baselines = [...active.baselines.entries()]
@@ -326,7 +357,14 @@ export default Plugin.define({
           ...resolveOptions,
           baselines: active.baselines,
         })
-        if (!isAllowed(policy, options.showUnknown)) {
+        // Both filters must pass (intersection = the smaller subset).
+        if (
+          !isAllowed(policy, {
+            showUnknown: options.showUnknown,
+            hideRetaining: options.hideRetaining,
+            hideTraining: options.hideTraining,
+          })
+        ) {
           editor.remove(model.providerID, model.id)
         }
       }

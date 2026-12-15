@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url"
 import {
   classifyRetentionCell,
   classifyTrainingCell,
+  parseGoModelsApi,
   parseGoPrivacy,
   parseConsolePrivacy,
   fetchRetentionPolicies,
@@ -384,6 +385,122 @@ test("showUnknown only widens scoped unknown models", () => {
   assert.equal(isAllowed(resolveRetention("opencode-go", "grok-4.7"), true), false)
 })
 
+test("policies carry the training axis separately from retention", () => {
+  // Go models API: both published flags are recorded (`zdr` -> retention,
+  // `training` -> training axis).
+  const api = toPolicyMap(parseGoModelsApi(goApiJson, { now: FRESH }).policies).get("opencode-go")
+  assert.ok(api)
+  assert.equal(api.get("kimi-k3")?.retention, "zero")
+  assert.equal(api.get("kimi-k3")?.training, false)
+  assert.equal(api.get("grok-4.7")?.retention, "not-zdr")
+  assert.equal(api.get("grok-4.7")?.training, false)
+  assert.equal(api.get("muse-spark-1.3-contributor")?.retention, "training")
+  assert.equal(api.get("muse-spark-1.3-contributor")?.training, true)
+  assert.equal(api.get("beam-contributor")?.training, true)
+  assert.equal(api.get("iceman-contributor-free")?.training, true)
+
+  // Console bullets: affirmative/negated/baseline training statements land on
+  // the training axis without disturbing the retention value.
+  const consoleMap = toPolicyMap(parseConsolePrivacy(modelsHtml, { now: FRESH }).policies).get(
+    "opencode",
+  )
+  assert.ok(consoleMap)
+  assert.equal(consoleMap.get("big-pickle")?.retention, "training")
+  assert.equal(consoleMap.get("big-pickle")?.training, true)
+  assert.equal(consoleMap.get("tinsel-alpha-free")?.retention, "30d")
+  assert.equal(consoleMap.get("tinsel-alpha-free")?.training, false)
+  assert.equal(consoleMap.get("subq-savant-1.4-free")?.training, false)
+  // NVIDIA's "logged ... to improve" exception keeps its not-zdr retention
+  // while carrying training: true.
+  assert.equal(consoleMap.get("nemotron-3.5-lightning-free")?.retention, "not-zdr")
+  assert.equal(consoleMap.get("nemotron-3.5-lightning-free")?.training, true)
+  // The catalog-wide baseline publishes the no-training half, so retention-only
+  // bullets (and API-family bullets) inherit training: false.
+  assert.equal(consoleMap.get("family:gpt")?.retention, "30d")
+  assert.equal(consoleMap.get("family:gpt")?.training, false)
+  assert.equal(consoleMap.get("family:mistral")?.training, false)
+
+  // Without the baseline sentence the training axis stays unstated (fail closed).
+  const parsed = parseConsolePrivacy(
+    consoleDoc(["Kimi K3: Requests are retained for 30 days."], [["Kimi K3", "kimi-k3"]]),
+    { now: FRESH },
+  )
+  assert.equal(parsed.baselineZero, false)
+  const noBaselineMap = toPolicyMap(parsed.policies).get("opencode")
+  assert.equal(noBaselineMap?.get("kimi-k3")?.retention, "30d")
+  assert.equal(noBaselineMap?.get("kimi-k3")?.training, undefined)
+
+  // Bundled snapshot entries are annotated on both axes.
+  const snapshot = snapshotPolicyMap()
+  assert.equal(snapshot.get("opencode-go")?.get("kimi-k3")?.training, false)
+  assert.equal(snapshot.get("opencode-go")?.get("beam-contributor")?.training, true)
+  assert.equal(snapshot.get("opencode-go")?.get("muse-spark-1.3-contributor")?.training, true)
+  assert.equal(snapshot.get("opencode-go")?.get("grok-4.7")?.training, false)
+  assert.equal(snapshot.get("opencode")?.get("big-pickle")?.training, true)
+  assert.equal(snapshot.get("opencode")?.get("kimi-k3")?.training, false)
+  assert.equal(snapshot.get("opencode")?.get("family:mistral")?.training, false)
+})
+
+test("hideRetaining and hideTraining are independent filters that intersect", () => {
+  const zero = resolveRetention("opencode-go", "kimi-k3", undefined, { now: FRESH })
+  const retains = resolveRetention("opencode-go", "grok-4.7", undefined, { now: FRESH })
+  const trainer = resolveRetention("opencode", "big-pickle")
+  const unknown = resolveRetention("opencode", "never-published")
+  assert.equal(zero.retention, "zero")
+  assert.equal(retains.retention, "30d")
+  assert.equal(trainer.retention, "training")
+
+  // Retention filter only (defaults): the original zero-retention behavior,
+  // identical to the bare-boolean showUnknown form.
+  assert.equal(isAllowed(retains, { showUnknown: false }), false)
+  assert.equal(isAllowed(trainer, { showUnknown: false }), false)
+  assert.equal(isAllowed(zero, { showUnknown: false }), true)
+  assert.equal(isAllowed(unknown, { showUnknown: true }), true)
+  assert.equal(
+    isAllowed(trainer, { showUnknown: true, hideRetaining: true }),
+    false,
+    "showUnknown never widens a training policy on the retention axis",
+  )
+
+  // Training filter only: retention is ignored, only trainers are hidden.
+  const trainingOnly = { showUnknown: false, hideRetaining: false, hideTraining: true }
+  assert.equal(isAllowed(retains, trainingOnly), true, "30-day retention passes when only training is filtered")
+  assert.equal(isAllowed(trainer, trainingOnly), false, "training models are hidden by the training filter")
+  assert.equal(isAllowed(zero, trainingOnly), true)
+  assert.equal(isAllowed(unknown, trainingOnly), false, "unstated training fails closed")
+
+  // Both selected: intersection (the smaller subset) — a model must pass both.
+  const both = { showUnknown: false, hideRetaining: true, hideTraining: true }
+  assert.equal(isAllowed(zero, both), true)
+  assert.equal(isAllowed(retains, both), false)
+  assert.equal(isAllowed(trainer, both), false)
+
+  // Neither selected: every in-scope model passes; expired claims still never do.
+  const neither = { showUnknown: false, hideRetaining: false, hideTraining: false }
+  assert.equal(isAllowed(retains, neither), true)
+  assert.equal(isAllowed(trainer, neither), true)
+  assert.equal(isAllowed(unknown, neither), true)
+  const expiredClaim = resolveRetention("opencode-go", "kimi-k3", undefined, { now: STALE })
+  assert.equal(expiredClaim.expired, true)
+  assert.equal(isAllowed(expiredClaim, neither), false)
+
+  // showUnknown widens unstated policies on the selected axes only; a
+  // published training signal is never widened.
+  assert.equal(
+    isAllowed(unknown, { showUnknown: true, hideRetaining: false, hideTraining: true }),
+    true,
+  )
+  assert.equal(
+    isAllowed(trainer, { showUnknown: true, hideRetaining: false, hideTraining: true }),
+    false,
+  )
+  assert.equal(
+    isAllowed(trainer, { showUnknown: true, hideRetaining: false, hideTraining: false }),
+    true,
+    "with both filters off the training signal does not hide the model",
+  )
+})
+
 test("partial source failure applies the successful provider and keeps the other snapshot", async () => {
   const fakeFetch = async (input: string | URL | Request): Promise<Response> => {
     const url = String(input)
@@ -613,5 +730,30 @@ test("option validation clamps refreshHours and validates providers/verifiedZdr"
     assert.deepEqual(invalidProviders.providers, ["opencode", "opencode-go"])
   } finally {
     console.warn = originalWarnForProviders
+  }
+})
+
+test("hideRetaining/hideTraining validate as booleans with safe defaults", () => {
+  const defaults = validateOptions(undefined)
+  assert.equal(defaults.hideRetaining, true, "retention filter defaults on (original behavior)")
+  assert.equal(defaults.hideTraining, false, "training filter is opt-in")
+
+  const toggled = validateOptions({ hideRetaining: false, hideTraining: true })
+  assert.equal(toggled.hideRetaining, false)
+  assert.equal(toggled.hideTraining, true)
+
+  const originalWarn = console.warn
+  const warnings: string[] = []
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "))
+  }
+  try {
+    const invalid = validateOptions({ hideRetaining: "yes", hideTraining: 1 })
+    assert.equal(invalid.hideRetaining, true)
+    assert.equal(invalid.hideTraining, false)
+    assert.ok(warnings.some((warning) => warning.includes("hideRetaining")))
+    assert.ok(warnings.some((warning) => warning.includes("hideTraining")))
+  } finally {
+    console.warn = originalWarn
   }
 })

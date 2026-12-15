@@ -597,6 +597,36 @@ test("invalid showUnknown/providers/verifiedZdr warn and use safe fallbacks", as
   }
 })
 
+test("hideRetaining/hideTraining options drive the model transform", async () => {
+  await silently(async () => {
+    const models: ModelRow[] = [
+      { providerID: "opencode", id: "gpt-5" }, // 30-day retention, no training
+      { providerID: "opencode", id: "big-pickle" }, // trains on request data
+      { providerID: "opencode-go", id: "kimi-k3" }, // zero retention, no training
+    ]
+    const cases: Array<[options: Record<string, unknown>, expected: string[]]> = [
+      // Defaults: retention filter only — the original zero-retention behavior.
+      [{}, ["opencode/big-pickle", "opencode/gpt-5"]],
+      // Training filter only: 30-day retention no longer hides gpt-5.
+      [{ hideRetaining: false, hideTraining: true }, ["opencode/big-pickle"]],
+      // Both selected: intersection (the smaller subset) — must pass both.
+      [{ hideRetaining: true, hideTraining: true }, ["opencode/big-pickle", "opencode/gpt-5"]],
+      // Neither selected: nothing is filtered.
+      [{ hideRetaining: false, hideTraining: false }, []],
+    ]
+
+    for (const [options, expected] of cases) {
+      const fakeFetch = (async () => new Response("<html></html>")) as typeof fetch
+      await withFetch(fakeFetch, async () => {
+        const harness = makeHarness({ options, models })
+        const cleanup = await plugin.setup(harness.ctx as never)
+        assert.deepEqual([...harness.apply()].sort(), expected, JSON.stringify(options))
+        await cleanup?.()
+      })
+    }
+  })
+})
+
 test("expired snapshot zeros stay disabled even with showUnknown", async () => {
   await silently(async () => {
     mock.timers.setTime(Date.parse("2027-01-10T00:00:00.000Z"))

@@ -1,6 +1,6 @@
 {
   "name": "opencode-zdr-models",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "OpenCode 2 plugin that keeps only providers' published zero-data-retention (ZDR) models in /models, with a fail-closed snapshot and live policy refresh.",
   "type": "module",
   "exports": {

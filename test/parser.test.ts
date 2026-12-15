@@ -285,6 +285,45 @@ test("parseGoPrivacy: training dominates retention, including Yes*", () => {
   assert.match(map.get("mystery-x")?.reason ?? "", /retention="0 days"/)
 })
 
+test("parseGoPrivacy: docs footnote training statements merge worst-wins", () => {
+  // The API/docs can disagree (the Go API flipped `go.training` to false on
+  // the Muse Spark Contributors while the docs footnotes still grant
+  // permission to train): the published docs claim must win as `true`.
+  const html = goPage(
+    [
+      ["Muse Spark 1.3 Contributor", "muse-spark-1.3-contributor"],
+      ["Beam Contributor", "beam-contributor"],
+      ["Muse Ember Free", "muse-ember-free"],
+      ["Grok 4.7", "grok-4.7"],
+    ],
+    [
+      ["Muse Spark 1.3 Contributor", "Not used", "Not ZDR"],
+      ["Beam Contributor", "Not used", "30 days"],
+      ["Muse Ember Free", "Not used", "0 days"],
+      ["Grok 4.7", "", "30 days"],
+    ],
+    `<ul>
+      <li>Muse Spark 1.3 Contributor: Heavily discounted token pricing in exchange for permission to use your prompts and completions to train future Meta models.</li>
+      <li>Beam Contributor: Free in exchange for permission to use your prompts and completions to train models. Data is retained for 30 days.</li>
+      <li>Muse Ember Free: Free for a limited time. No data training: your prompts and completions are not used to train models.</li>
+      <li>Grok 4.7: ZDR disables important API features that depend on stored data.</li>
+    </ul>`,
+  )
+  const map = byId(parseGoPrivacy(html, { now: FIXED_NOW }), "opencode-go")
+  assert.ok(map)
+  assert.equal(map.get("muse-spark-1.3-contributor")?.training, true, "footnote trains beats a stale no-training cell")
+  assert.equal(map.get("muse-spark-1.3-contributor")?.retention, "not-zdr", "retention axis stays from the table")
+  assert.equal(map.get("beam-contributor")?.training, true)
+  assert.equal(map.get("beam-contributor")?.retention, "30d", "both axes stay separate")
+  assert.equal(map.get("muse-ember-free")?.training, false, "published no-training footnote fills the axis")
+  assert.equal(map.get("muse-ember-free")?.retention, "zero")
+  assert.equal(
+    map.get("grok-4.7")?.training,
+    undefined,
+    "a footnote without a training statement never invents one",
+  )
+})
+
 test("parseGoPrivacy: unknown day values and duplicate rows fail closed", () => {
   const html = goPage(
     [

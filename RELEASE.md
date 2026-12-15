@@ -81,6 +81,28 @@ explicit publish approval by the repository owner.
 - **OpenDock** — no submission needed. Its daily crawl lists public npm packages
   with the `opencode-plugin` keyword.
 
+## Dependency audit (2026-12-14)
+
+Command: `npm audit --omit=dev` on the 1.2.0 tree (`@opencode/plugin@2.4.5`).
+
+```text
+17 vulnerabilities (13 moderate, 1 high, 3 critical)
+```
+
+All advisories are in the transitive `@opencode/plugin` install tree
+(`cross-spawn` 7.0.0–7.1.0 Windows-only command/argument injection — 3
+critical; `glob`/`minimatch` moderate; `pacote`/`@npmcli`/sigstore-TUF
+paths for the high/moderate remainder). npm reports the fix as
+`@opencode/plugin@2.5.1`, outside the exact `2.4.5` pin.
+
+**These advisories are not fixed by this change.** They remain documented
+as host-provided runtime risk: the plugin uses only `Plugin.define` from
+`@opencode/plugin`, spawns nothing, and the OpenCode host provides the
+plugin runtime. `npm audit fix` was not run because it would change the
+pinned tree (and the supported OpenCode runtime) without a compatibility
+test; the dependabot PR for the 2.5.x bump is tracked separately. Re-run
+`npm audit --omit=dev` at every release.
+
 ## Dependency audit (2026-11-02)
 
 Command: `npm audit --omit=dev` (also `npm audit` for the full tree).

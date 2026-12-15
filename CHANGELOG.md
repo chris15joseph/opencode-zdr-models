@@ -5,6 +5,48 @@ All notable changes to `opencode-zdr-models` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-14
+
+Model policies now carry the two published privacy distinctions as separate
+axes, with an opt-in filter for the training axis.
+
+### Added
+
+- **Two-axis policy format.** Every policy records *"retaining your data"*
+  (the existing retention axis) and *"training on your data"* (the new
+  `training` field: `true`, `false`, or unstated) separately, matching the Go
+  models API's `go.zdr`/`go.training` flags, the docs' Model training column
+  and privacy footnotes, and the Console training bullets. `true`/`false`
+  travel through the cache, the resolution result, and the reload
+  fingerprint.
+- **`hideTraining` option (opt-in, default `false`)** — hide scoped models
+  published as training on request data, independent of retention. Unstated
+  training fails closed unless `showUnknown` is enabled, and a published
+  training signal is never widened by `showUnknown`.
+- **`hideRetaining` option (default `true`)** — the existing
+  zero-retention-only behavior as an explicit toggle. The two filters
+  combine as an intersection: with both selected a model must pass both (the
+  smaller subset of the two); with neither selected no scoped model is
+  filtered (expired ZDR claims remain never selectable). The defaults
+  reproduce previous behavior exactly.
+- The Console catalog-wide baseline now also publishes its no-training half:
+  exception-free policies and API-family bullets inherit `training: false`.
+  `verifiedZdr` attestations carry `training: false`; NVIDIA trial endpoints
+  carry `training: true`.
+
+### Fixed
+
+- **Go docs footnote training statements merge worst-wins over the API
+  flags.** The Go API's `go.training` flag disagrees with the published docs
+  for the Muse Spark Contributor models (flagged upstream in
+  anomalyco/opencode#70857): the API reports `false` while the docs
+  footnotes still grant permission to train. The footnote statements are now
+  parsed and a published `true` always dominates, so the training filter can
+  never miss a documented trainer.
+- Snapshot cache version bumped to 4: caches written without the training
+  axis are ignored and refetched instead of failing closed until the next
+  refresh.
+
 ## [1.1.0] - 2026-12-07
 
 Restore Go-catalog filtering after the OpenCode docs redesign, and make the

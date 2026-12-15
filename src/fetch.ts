@@ -1,6 +1,15 @@
 /**
  * Live data pipeline for retention policies.
  *
+ * The published sources carry TWO independent distinctions, which this
+ * pipeline keeps separate on every policy:
+ *
+ * - "retaining your data"  -> the `retention` axis (`zdr` flag, the "Data
+ *   retention" column, retention bullets).
+ * - "training on your data" -> the `training` axis (`go.training` flag, the
+ *   "Model training" column, training bullets), recorded as
+ *   `ScopedPolicy.training`.
+ *
  * Fetches and parses the published privacy data:
  *
  * - https://opencode.ai/inference/go/v1/models (public models API)
@@ -508,27 +517,43 @@ function dedupePolicies(policies: readonly ScopedPolicy[]): ScopedPolicy[] {
 }
 
 /**
- * Affirmative training signals. Negated phrases ("not used for training") are
- * explicitly excluded so a privacy baseline is not misread as training.
+ * Negated training phrases: a published no-training statement ("not used for
+ * training"). Checked before any affirmative signal so a privacy baseline is
+ * not misread as training.
+ */
+const TRAINING_NEGATION =
+  /\bnot\s+(?:be\s+)?used\s+(?:to\s+)?(?:improve|train)|\bnot\s+used\s+for\s+(?:model\s+)?(?:training|improvement)|\bno\s+training\b/
+
+/** Affirmative training signals (only consulted when no negation is present). */
+const TRAINING_AFFIRMATIVE =
+  /\b(?:may|can|might|will)\s+(?:be\s+)?(?:retained\s+(?:and\s+)?)?(?:be\s+)?used\s+(?:to\s+)?(?:improve|train)\b|\bused\s+to\s+(?:improve|train)\b|\bused\s+for\s+(?:model\s+)?(?:training|improvement)\b|\bpermission\s+to\s+use\s+your\s+prompts\b[\s\S]{0,120}\b(?:train|improve)\b|\btrain\s+(?:future|our|the)\s+models?\b/
+
+/**
+ * Whether free text carries an affirmative training signal. Negated phrases
+ * ("not used for training") are explicitly excluded so a privacy baseline is
+ * not misread as training.
  */
 function hasTrainingSignal(text: string): boolean {
   const value = text.toLowerCase()
-  if (
-    /\bnot\s+(?:be\s+)?used\s+(?:to\s+)?(?:improve|train)|\bnot\s+used\s+for\s+(?:model\s+)?(?:training|improvement)|\bno\s+training\b/.test(
-      value,
-    )
-  ) {
-    return false
-  }
-  return (
-    /\b(?:may|can|might|will)\s+(?:be\s+)?(?:retained\s+(?:and\s+)?)?(?:be\s+)?used\s+(?:to\s+)?(?:improve|train)\b/.test(
-      value,
-    ) ||
-    /\bused\s+to\s+(?:improve|train)\b/.test(value) ||
-    /\bused\s+for\s+(?:model\s+)?(?:training|improvement)\b/.test(value) ||
-    /\bpermission\s+to\s+use\s+your\s+prompts\b[\s\S]{0,120}\b(?:train|improve)\b/.test(value) ||
-    /\btrain\s+(?:future|our|the)\s+models?\b/.test(value)
-  )
+  if (TRAINING_NEGATION.test(value)) return false
+  return TRAINING_AFFIRMATIVE.test(value)
+}
+
+/**
+ * The "training on your data" axis for free text: `true`/`false` when the
+ * text publishes it, `undefined` when unstated. This is deliberately
+ * independent of retention classification: an NVIDIA-style "logged ... to
+ * improve" policy keeps its `not-zdr` retention while still carrying
+ * `training: true`.
+ */
+function trainingSignalFromText(text: string): boolean | undefined {
+  const value = text.toLowerCase()
+  if (TRAINING_NEGATION.test(value)) return false
+  if (TRAINING_AFFIRMATIVE.test(value)) return true
+  // "Your use is logged ... to improve NVIDIA products and services" is a
+  // published training exception even though it never says "used to train".
+  if (/\blog(?:ged|s)?\b[\s\S]{0,160}\bimprove\b/.test(value)) return true
+  return undefined
 }
 
 /**
@@ -581,6 +606,19 @@ export function classifyTrainingCell(cell: string): Retention | undefined {
   if (!text) return undefined
   if (/^yes\b/.test(text)) return "training"
   if (/^(?:true|used|opt[- ]in)\b/.test(text)) return "training"
+  return undefined
+}
+
+/**
+ * The "training on your data" axis for a training-table cell: `true` for any
+ * `Yes*` variant, `false` for published negatives ("No", "Not used"), and
+ * `undefined` when the cell is empty or unrecognised (fails closed).
+ */
+function trainingCellSignal(cell: string): boolean | undefined {
+  const text = stripTags(cell).toLowerCase().trim()
+  if (!text) return undefined
+  if (classifyTrainingCell(text) === "training") return true
+  if (/^(?:no|none|not used|not trained|never|false)\b/.test(text)) return false
   return undefined
 }
 
@@ -639,8 +677,10 @@ export interface ParseOptions {
 
 /**
  * Parse the Go privacy table: "Model | Model training | Data retention".
- * Training dominates retention. Names are converted to model IDs through the
- * endpoints table; rows without a mapping are skipped rather than guessed.
+ * Training dominates retention on the retention axis (the row collapses to
+ * `training`), while the training axis (`ScopedPolicy.training`) is recorded
+ * separately. Names are converted to model IDs through the endpoints table;
+ * rows without a mapping are skipped rather than guessed.
  */
 export function parseGoPrivacy(html: string, options: ParseOptions = {}): ScopedPolicy[] {
   const tables = extractTables(html)
@@ -648,6 +688,23 @@ export function parseGoPrivacy(html: string, options: ParseOptions = {}): Scoped
   const policies: ScopedPolicy[] = []
   const now = options.now ?? Date.now()
   const today = new Date(now).toISOString().slice(0, 10)
+
+  // Footnote bullets next to the privacy table publish per-model training
+  // terms ("permission to use your prompts ... to train", "No data training").
+  // They are merged worst-wins (`true` dominates) so a stale API flag can
+  // never contradict a published docs training claim.
+  const footnoteTraining = new Map<string, boolean>()
+  for (const item of listItems(html)) {
+    const sep = item.indexOf(":")
+    if (sep <= 0) continue
+    const subject = item.slice(0, sep).trim()
+    if (!subject) continue
+    const signal = trainingSignalFromText(item.slice(sep + 1))
+    if (signal === undefined) continue
+    const key = nameKey(subject)
+    if (footnoteTraining.get(key) === true) continue
+    footnoteTraining.set(key, signal)
+  }
 
   for (const rows of tables) {
     for (let headerIndex = 0; headerIndex < Math.min(rows.length, 5); headerIndex++) {
@@ -671,12 +728,17 @@ export function parseGoPrivacy(html: string, options: ParseOptions = {}): Scoped
         const id = toID(name, nameToId)
         if (!id) continue
 
-        const training = classifyTrainingCell(trainingRaw)
-        const retention = classifyRetentionCell(retentionRaw)
+        const trainingAxis = trainingCellSignal(trainingRaw)
+        const retentionClass = classifyRetentionCell(retentionRaw)
         // Training is a known fact and dominates any retention cell, including
         // an unclassified one. Unknown retention alone still fails closed.
         let final: Retention =
-          training === "training" ? "training" : (worstRetention(training, retention) ?? "unknown")
+          trainingAxis === true || retentionClass === "training"
+            ? "training"
+            : (retentionClass ?? "unknown")
+        const bulletSignal = footnoteTraining.get(nameKey(name))
+        const training =
+          final === "training" || bulletSignal === true ? true : (trainingAxis ?? bulletSignal)
         const conditional = conditionalFromFootnote(html, name, retentionRaw)
         if (final === "zero" && retentionRaw.includes("*")) {
           const validUntil = conditional.validUntil
@@ -691,7 +753,12 @@ export function parseGoPrivacy(html: string, options: ParseOptions = {}): Scoped
           `Go privacy table (live ${today}): training="${trainingRaw || "?"}", retention="${retentionRaw || "?"}"`,
         ]
         if (conditional.conditions) reasonParts.push(conditional.conditions)
-        if (training && training !== retention) reasonParts.push("training dominates retention")
+        if (bulletSignal !== undefined) {
+          reasonParts.push(`docs footnote training statement: trains=${bulletSignal}`)
+        }
+        if (trainingAxis === true && retentionClass !== "training") {
+          reasonParts.push("training dominates retention")
+        }
         if (final === "unknown" && retentionRaw.includes("*")) {
           reasonParts.push("conditional zero is expired or its validity window is unknown; fail-closed")
         } else if (final === "unknown") {
@@ -703,6 +770,7 @@ export function parseGoPrivacy(html: string, options: ParseOptions = {}): Scoped
           modelID: id,
           name,
           retention: final,
+          training,
           reason: reasonParts.join("; "),
           source: "live",
           validUntil: conditional.validUntil,
@@ -719,11 +787,12 @@ export function parseGoPrivacy(html: string, options: ParseOptions = {}): Scoped
  * Validate the public Go models API payload.
  *
  * Each item carries the model `id`, its display `name`, and a `go` object with
- * the published privacy flags: `zdr` (retains none of your data) and
- * `training` (trains on request data). Items without parseable `id`/`name`
- * are skipped entirely; items with `id`/`name` but unparseable flags still
- * contribute to the display-name map but get no policy (they fail closed as
- * `unknown` during resolution).
+ * the two published privacy flags: `zdr` (retains none of your data ->
+ * "retaining your data" axis) and `training` (trains on request data ->
+ * "training on your data" axis). Both are recorded on the policy. Items
+ * without parseable `id`/`name` are skipped entirely; items with `id`/`name`
+ * but unparseable flags still contribute to the display-name map but get no
+ * policy (they fail closed as `unknown` during resolution).
  */
 /**
  * Strip a trailing revision-number token from a display name before keying it
@@ -775,6 +844,8 @@ export function parseGoModelsApi(
     const training = typeof go?.training === "boolean" ? go.training : undefined
     if (zdr === undefined && training === undefined) continue
 
+    // Retention axis from `zdr` ("retaining your data"); a published training
+    // signal collapses the retention cell so a trainer can never read as zero.
     const retention: Retention = training === true ? "training" : zdr === true ? "zero" : "not-zdr"
     const regionLimited = go?.limited_regions === true
     const reasonParts = [
@@ -786,6 +857,7 @@ export function parseGoModelsApi(
       modelID: id,
       name,
       retention,
+      training,
       reason: reasonParts.join("; "),
       source: "live",
     })
@@ -805,17 +877,23 @@ const API_FAMILIES: Record<string, string> = {
   xai: "grok",
 }
 
-function consoleRetention(text: string, family?: string): Retention {
-  // Training is the strongest signal and can appear alongside "0 days".
-  if (hasTrainingSignal(text)) return "training"
+function consoleRetention(
+  text: string,
+  family?: string,
+): { retention: Retention; training?: boolean } {
+  // Retention classification is unchanged: training wording in the bullet
+  // collapses to the `training` retention (dominant, never selectable by the
+  // retention filter), while the training axis is recorded separately.
+  if (hasTrainingSignal(text)) return { retention: "training", training: true }
 
   const classified = classifyRetentionCell(text)
-  if (classified) return classified
+  const training = trainingSignalFromText(text)
+  if (classified) return { retention: classified, training }
 
   // The Mistral bullet only says data is retained under Mistral's policy; it
   // never promises ZDR, so the family default is not-zdr.
-  if (family === "mistral") return "not-zdr"
-  return "unknown"
+  if (family === "mistral") return { retention: "not-zdr", training }
+  return { retention: "unknown", training }
 }
 
 function looksLikeModelSubject(subject: string): boolean {
@@ -923,13 +1001,14 @@ export function parseConsolePrivacy(
       const familyName = apiFamily[1].toLowerCase()
       const family = API_FAMILIES[familyName]
       if (!family) continue
-      const retention = consoleRetention(rest, family)
+      const { retention, training } = consoleRetention(rest, family)
       policies.push({
         providerID: "opencode",
         modelID: "*",
         family,
         name: subject,
         retention,
+        training,
         reason: `Console privacy section (live ${today}): "${rest.slice(0, 200)}"`,
         source: "live",
       })
@@ -942,17 +1021,26 @@ export function parseConsolePrivacy(
     // table mapping we cannot safely apply a live policy to a catalog ID.
     if (!id) continue
 
-    const retention = consoleRetention(rest)
+    const { retention, training } = consoleRetention(rest)
     policies.push({
       providerID: "opencode",
       modelID: id,
       name: subject,
       retention,
+      training,
       reason: `Console privacy section (live ${today}): "${rest.slice(0, 200)}"${retention === "unknown" ? "; bullet could not be classified, fail-closed" : ""}`,
       source: "live",
     })
   }
-  return { policies: dedupePolicies(policies), baselineZero: consoleBaselineZero(section) }
+
+  const baselineZero = consoleBaselineZero(section)
+  // The baseline sentence publishes the no-training half too ("do not use
+  // your data for model training, with the following exceptions"): bullets
+  // without their own training statement inherit `training: false`.
+  const withTrainingAxis = baselineZero
+    ? policies.map((policy) => (policy.training === undefined ? { ...policy, training: false } : policy))
+    : policies
+  return { policies: dedupePolicies(withTrainingAxis), baselineZero }
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,10 +1218,15 @@ function mergeGoPolicies(
       continue
     }
     const retention = worstRetention(api.retention, doc.retention) ?? api.retention
+    const training =
+      api.training === true || doc.training === true
+        ? true
+        : (doc.training ?? api.training)
     const zeroish = retention === "zero"
     merged.push({
       ...doc,
       retention,
+      training,
       source: "live",
       reason: `${api.reason}; ${doc.reason}`,
       ...(zeroish ? { validUntil: doc.validUntil, conditions: doc.conditions } : {}),
