@@ -8,7 +8,7 @@ explicit publish approval by the repository owner.
 
 ## Supported runtime
 
-- OpenCode 2.4.5 (`@opencode/plugin` pinned to exactly `2.4.5`).
+- OpenCode 2.4.5 host (`@opencode/plugin` pinned to exactly `2.5.1`).
 - Node.js `>=20` for development, tests, and CI. CI runs Node 20, 22, 24, and
   26.
 - The package entry is raw TypeScript (`exports["."] = "./src/index.ts"`). The
@@ -103,6 +103,33 @@ pinned tree (and the supported OpenCode runtime) without a compatibility
 test; the dependabot PR for the 2.5.x bump is tracked separately. Re-run
 `npm audit --omit=dev` at every release.
 
+## Dependency audit (2026-12-14, after `npm audit fix --force`)
+
+Commands: `npm audit fix` (no change: every fix required the force path),
+then `npm audit fix --force` on the 1.2.0 tree, then `npm audit fix` again
+(no further change).
+
+```text
+before: 17 vulnerabilities (13 moderate, 1 high, 3 critical)
+after:  16 vulnerabilities (15 moderate, 1 high)  — all "No fix available"
+```
+
+- **Fixed by the forced bump to `@opencode/plugin@2.5.1`**: all 3 criticals
+  (`cross-spawn` 7.0.0–7.1.0 Windows command/argument injection) and the
+  `@npmcli`/sigstore paths that depended on them. Functionality on the new
+  pin was verified before committing: `tsc --noEmit`, all 64 unit tests
+  (including the packed-install/import smoke), and a live fetch/resolve
+  smoke against the real Go models API and both docs pages — behavior
+  identical to 2.4.5. The CI pack smoke check pins the version string and
+  was updated to `2.5.1`.
+- **Remaining, no fix available upstream**: `glob` <=14.0.5 and
+  `minimatch` 7.0.0–11.0.7 (moderate, denial of service) and `tar` <=8.0.1
+  (high, symlink-escape/DoS advisories) — all transitive through
+  `@opencode/plugin` → `@opencode/util` → the pacote/npm install stack.
+  They are host-provided runtime paths this plugin never exercises (it
+  installs nothing and spawns nothing) and cannot be resolved from this
+  repository until the upstream dependency tree moves.
+
 ## Dependency audit (2026-11-02)
 
 Command: `npm audit --omit=dev` (also `npm audit` for the full tree).
@@ -151,7 +178,7 @@ Rationale:
 
 Use this for every change to either plugin:
 
-- [ ] `package.json`: exact `@opencode/plugin` pin (`2.4.5`),
+- [ ] `package.json`: exact `@opencode/plugin` pin (`2.5.1`),
       `engines.node >= 20`, `repository`, `author`, `homepage`, `bugs`,
       `publishConfig.access = public`, and a `files` allowlist.
 - [ ] `package-lock.json` committed; CI uses `npm ci`; no `node_modules/`,
